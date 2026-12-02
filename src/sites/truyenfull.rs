@@ -168,7 +168,7 @@ impl Site for TruyenFull {
         let html = Html::parse_document(&http::get(&story.url)?);
         let sel = Selector::parse("ul.list-chapter li a").unwrap();
         let mut out = Vec::new();
-        for (i, a) in html.select(&sel).enumerate() {
+        for a in html.select(&sel) {
             let href = a.value().attr("href").unwrap_or("");
             if href.is_empty() {
                 continue;
@@ -184,7 +184,7 @@ impl Site for TruyenFull {
             }
             title = dedup_chapter_title(&title);
             out.push(Chapter {
-                index: i + 1,
+                index: out.len() + 1,
                 title,
                 url: self.abs(href),
             });

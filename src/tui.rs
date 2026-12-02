@@ -13,9 +13,15 @@ use crate::site::{Chapter, Site, Story};
 /// Màn hình đọc truyện: trái = danh sách chương, phải = nội dung.
 pub fn run(site: &dyn Site, story: &Story, chapters: &[Chapter]) -> Result<()> {
     let mut terminal = ratatui::init();
-    let res = reader(&mut terminal, site, story, chapters);
+    // panic cũng phải restore terminal (tắt raw mode, thoát alt screen)
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reader(&mut terminal, site, story, chapters)
+    }));
     ratatui::restore();
-    res
+    match res {
+        Ok(r) => r,
+        Err(p) => std::panic::resume_unwind(p),
+    }
 }
 
 fn reader(

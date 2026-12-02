@@ -1,11 +1,27 @@
 use std::io::Read;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use anyhow::Result;
+
 pub const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
 
-/// GET `url` and return the body as a String.
+/// Agent dùng chung với timeout rõ ràng — domain chết không treo CLI.
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        let config = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(8)))
+            .timeout_global(Some(Duration::from_secs(25)))
+            .build();
+        ureq::Agent::new_with_config(config)
+    })
+}
+
+/// GET `url` và trả body dạng String.
 pub fn get(url: &str) -> Result<String> {
-    let resp = ureq::get(url)
+    let resp = agent()
+        .get(url)
         .header("User-Agent", USER_AGENT)
         .header("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.8")
         .call()?;
@@ -14,9 +30,10 @@ pub fn get(url: &str) -> Result<String> {
     Ok(s)
 }
 
-/// Probe `url`; returns true on a 2xx/3xx response with non-empty body.
+/// Probe `url`; true nếu có response và body không rỗng.
 pub fn reachable(url: &str) -> bool {
-    ureq::get(url)
+    agent()
+        .get(url)
         .header("User-Agent", USER_AGENT)
         .call()
         .map(|mut r| {
@@ -26,8 +43,8 @@ pub fn reachable(url: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Try each base URL in order, return the first that responds 200.
-/// `preferred` (last known good) is tried first to save time.
+/// Thử lần lượt các base URL, trả về domain đầu tiên phản hồi 200.
+/// `preferred_file` lưu domain sống gần nhất để thử trước ở lần sau.
 pub fn resolve_base(candidates: &[&str], preferred_file: &std::path::Path) -> Result<String> {
     let mut order: Vec<String> = Vec::new();
     if let Ok(saved) = std::fs::read_to_string(preferred_file) {
