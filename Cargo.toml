@@ -13,3 +13,7 @@ dirs = "7.0.0"
 ratatui = "0.30.2"
 scraper = "0.29.0"
 ureq = "3.5.2"
+
+[[bin]]
+name = "novel"
+path = "src/main.rs"
