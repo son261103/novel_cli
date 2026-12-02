@@ -39,6 +39,15 @@ pub trait Site: Send + Sync {
     fn clone_site(&self) -> Box<dyn Site> {
         find_site(self.id()).expect("site id phải có trong registry")
     }
+    /// Các chuyên mục browse được: (id, nhãn). Rỗng = không hỗ trợ.
+    fn listings(&self) -> Vec<(&'static str, &'static str)> {
+        vec![]
+    }
+    /// Danh sách truyện của 1 chuyên mục, page 1-based.
+    fn browse(&self, listing: &str, page: usize) -> Result<Vec<Story>> {
+        let _ = (listing, page);
+        anyhow::bail!("site này không hỗ trợ browse")
+    }
     /// Trả về text thuần của chương (đã bóc HTML, giữ xuống dòng).
     fn chapter_text(&self, chapter: &Chapter) -> Result<String>;
 }

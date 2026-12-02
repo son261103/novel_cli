@@ -69,6 +69,15 @@ pub fn resolve_base(candidates: &[&str], markers: &[&str], preferred_file: &Path
         }
     }
 
+    // fast path: domain sống lần trước còn sống → 1 request là đủ,
+    // không phải chờ probe song song toàn bộ
+    if let Some(first) = order.first() {
+        if probe_verified(first, markers) {
+            let _ = std::fs::write(preferred_file, first);
+            return Ok(first.clone());
+        }
+    }
+
     // probe song song — domain chết không làm chậm domain sống
     let ok: Vec<bool> = std::thread::scope(|scope| {
         let handles: Vec<_> = order

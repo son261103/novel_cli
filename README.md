@@ -28,9 +28,10 @@ novel --domain https://... <lệnh>   # override domain site thủ công
 
 ### Phím trong TUI
 
+- **Trang chủ (browse)**: hiện sẵn danh sách truyện theo chuyên mục — `Tab`/`←→`/`l`/`h` đổi chuyên mục (Mới, Hot, Full, Tiên Hiệp, Kiếm Hiệp, Ngôn Tình, Đam Mỹ, Teen), `PgUp`/`PgDn`/`.`/`,` đổi trang, `↑↓`/`j`/`k` chọn truyện, `Enter` đọc, `/` hoặc `s` sang search
 - Màn search: gõ tên → `Enter`
 - Màn kết quả: `↑↓` chọn, `Enter`/`1-9` mở, `Esc` quay lại
-- Màn đọc: `↑↓` đổi chương, `j/k` cuộn, `PgUp/PgDn` trang, `r` tải lại, `Esc`/`b` về kết quả, `q`/`Ctrl+C` thoát
+- Màn đọc: `↑↓` đổi chương, `j/k` cuộn, `PgUp/PgDn` trang, `1-9` nhảy chương, `r`/`Enter` tải lại, `Esc`/`b` quay lại, `q`/`Ctrl+C` thoát
 
 ## Nguồn truyện
 

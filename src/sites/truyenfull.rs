@@ -16,17 +16,19 @@ pub fn set_base_override(url: &str) {
     let _ = OVERRIDE.set(url.trim().trim_end_matches('/').to_string());
 }
 
-pub struct TruyenFull {
-    base: OnceLock<String>,
-}
+/// Base domain resolve MỘT LẦN cho cả process — mọi instance chia sẻ,
+/// tránh probe lại 12 domain mỗi lần clone_site/find_site.
+static BASE: OnceLock<String> = OnceLock::new();
+
+pub struct TruyenFull;
 
 impl TruyenFull {
     pub fn new() -> Self {
-        Self { base: OnceLock::new() }
+        Self
     }
 
     fn base(&self) -> Result<&str> {
-        if let Some(b) = self.base.get() {
+        if let Some(b) = BASE.get() {
             return Ok(b);
         }
         // override thủ công qua env hoặc --domain:
@@ -47,8 +49,8 @@ impl TruyenFull {
                 http::resolve_base(self.domains(), MARKERS, &preferred)?
             }
         };
-        let _ = self.base.set(base);
-        Ok(self.base.get().unwrap())
+        let _ = BASE.set(base);
+        Ok(BASE.get().unwrap())
     }
 
     fn abs(&self, path_or_url: &str) -> String {
@@ -91,53 +93,22 @@ impl Site for TruyenFull {
         let base = self.base()?.to_string();
         let url = format!("{base}/tim-kiem/?tukhoa={}", urlencoding(query));
         let html = Html::parse_document(&http::get(&url)?);
-        let item_sel = Selector::parse("div.row[itemtype]").unwrap();
-        let title_sel = Selector::parse(".truyen-title a").unwrap();
-        let author_sel = Selector::parse(".author").unwrap();
-        let cover_sel = Selector::parse("img.cover").unwrap();
-        let chap_sel = Selector::parse("a[href*=\"/chuong\"]").unwrap();
+        Ok(parse_items(&html, &base))
+    }
 
-        let mut out = Vec::new();
-        for item in html.select(&item_sel) {
-            let link = item.select(&title_sel).next();
-            let Some(a) = link else { continue };
-            let href = a.value().attr("href").unwrap_or("");
-            if href.is_empty() || href.contains("/chuong") {
-                continue;
-            }
-            let slug = Self::slug_of(href);
-            let title = a.text().collect::<String>().trim().to_string();
-            let title = if title.is_empty() {
-                a.value().attr("title").unwrap_or(&slug).to_string()
-            } else {
-                title
-            };
-            let author = item
-                .select(&author_sel)
-                .next()
-                .map(|e| e.text().collect::<String>().trim().to_string());
-            let cover = item
-                .select(&cover_sel)
-                .next()
-                .and_then(|e| e.value().attr("src"))
-                .map(|s| s.to_string());
-            // chương mới nhất: link chương cuối trong item
-            let latest = item
-                .select(&chap_sel)
-                .last()
-                .map(|e| e.text().collect::<String>().trim().to_string());
-            out.push(Story {
-                slug: slug.clone(),
-                url: format!("{base}/{slug}/"),
-                title,
-                cover,
-                author,
-                description: None,
-                status: None,
-                latest_chapter: latest,
-            });
-        }
-        Ok(out)
+    fn listings(&self) -> Vec<(&'static str, &'static str)> {
+        LISTINGS.to_vec()
+    }
+
+    fn browse(&self, listing: &str, page: usize) -> Result<Vec<Story>> {
+        let base = self.base()?.to_string();
+        let url = if page <= 1 {
+            format!("{base}/danh-sach/{listing}/")
+        } else {
+            format!("{base}/danh-sach/{listing}/trang-{page}/")
+        };
+        let html = Html::parse_document(&http::get(&url)?);
+        Ok(parse_items(&html, &base))
     }
 
     fn story(&self, slug_or_url: &str) -> Result<Story> {
@@ -303,3 +274,68 @@ fn dedup_chapter_title(title: &str) -> String {
     }
     title.to_string()
 }
+
+/// Parse các item `div.row[itemtype]` (dùng chung cho search & browse).
+fn parse_items(html: &Html, base: &str) -> Vec<Story> {
+    let item_sel = Selector::parse("div.row[itemtype]").unwrap();
+    let title_sel = Selector::parse(".truyen-title a").unwrap();
+    let author_sel = Selector::parse(".author").unwrap();
+    let cover_sel = Selector::parse("img.cover").unwrap();
+    let chap_sel = Selector::parse("a[href*=\"/chuong\"]").unwrap();
+
+    let mut out = Vec::new();
+    for item in html.select(&item_sel) {
+        let link = item.select(&title_sel).next();
+        let Some(a) = link else { continue };
+        let href = a.value().attr("href").unwrap_or("");
+        if href.is_empty() || href.contains("/chuong") {
+            continue;
+        }
+        let slug = TruyenFull::slug_of(href);
+        let title = a.text().collect::<String>().trim().to_string();
+        let title = if title.is_empty() {
+            a.value().attr("title").unwrap_or(&slug).to_string()
+        } else {
+            title
+        };
+        let author = item
+            .select(&author_sel)
+            .next()
+            .map(|e| e.text().collect::<String>().trim().to_string());
+        let cover = item
+            .select(&cover_sel)
+            .next()
+            .and_then(|e| e.value().attr("src"))
+            .map(|s| s.to_string());
+        // chương mới nhất: link chương cuối trong item
+        let latest = item
+            .select(&chap_sel)
+            .last()
+            .map(|e| e.text().collect::<String>().trim().to_string());
+        out.push(Story {
+            slug: slug.clone(),
+            url: format!("{base}/{slug}/"),
+            title,
+            cover,
+            author,
+            description: None,
+            status: None,
+            latest_chapter: latest,
+        });
+    }
+    out
+}
+
+/// Chuyên mục browse trên truyenfull.live/danh-sach/...
+const LISTINGS: &[(&str, &str)] = &[
+    ("truyen-moi", "Mới cập nhật"),
+    ("truyen-hot", "Hot"),
+    ("truyen-full", "Full"),
+    ("tien-hiep-hay", "Tiên Hiệp"),
+    ("kiem-hiep-hay", "Kiếm Hiệp"),
+    ("ngon-tinh-hay", "Ngôn Tình"),
+    ("ngon-tinh-hai", "Ngôn Tình 18+"),
+    ("dam-my-hay", "Đam Mỹ"),
+    ("dam-my-hai", "Đam Mỹ 18+"),
+    ("truyen-teen-hay", "Teen"),
+];
