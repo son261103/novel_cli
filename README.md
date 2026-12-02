@@ -34,9 +34,9 @@ novel --domain https://... <lệnh>   # override domain site thủ công
 
 ## Nguồn truyện
 
-| id | trang | ghi chú |
-|----|-------|---------|
-| `truyenfull` | truyenfull.* | domain tự probe song song + verify marker; clone/redirect giả bị loại |
+| id           | trang         | ghi chú                                                               |
+| ------------ | ------------- | --------------------------------------------------------------------- |
+| `truyenfull` | truyenfull.\* | domain tự probe song song + verify marker; clone/redirect giả bị loại |
 
 Thêm nguồn mới: implement trait `Site` trong `src/site.rs`, đăng ký ở `registry()`.
 
