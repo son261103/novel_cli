@@ -1,7 +1,7 @@
 use std::io;
 
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -57,6 +57,10 @@ fn interactive(terminal: &mut Terminal<ratatui::backend::CrosstermBackend<io::St
         let Event::Key(key) = event::read()? else { continue };
         if key.kind != KeyEventKind::Press {
             continue;
+        }
+        // Ctrl+C: thoát ở mọi màn hình
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            break;
         }
 
         // move screen ra khỏi biến để match by value (transition = gán Screen mới)
