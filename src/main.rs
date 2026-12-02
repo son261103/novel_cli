@@ -31,6 +31,11 @@ struct Cli {
     #[arg(long, global = true)]
     site: Option<String>,
 
+    /// override domain site thủ công, vd: --domain https://truyenfull.xxx
+    /// (tương đương env NOVEL_TRUYENFULL_BASE; dùng khi site đổi domain lạ)
+    #[arg(long, global = true)]
+    domain: Option<String>,
+
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -67,6 +72,9 @@ enum Cmd {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(d) = &cli.domain {
+        sites::truyenfull::set_base_override(d);
+    }
     match cli.cmd {
         Cmd::Sites => {
             println!("{}", paint(C_LABEL, "Sites hỗ trợ:"));

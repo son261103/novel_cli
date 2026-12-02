@@ -9,6 +9,13 @@ use crate::site::{Chapter, Site, Story};
 
 /// truyenfull.live là domain hiện tại; các domain cũ giữ làm dự phòng
 /// phòng khi site đổi domain (truyenfull.vn → .com → .live...).
+/// Override domain từ CLI `--domain` (set 1 lần lúc khởi động).
+static OVERRIDE: OnceLock<String> = OnceLock::new();
+
+pub fn set_base_override(url: &str) {
+    let _ = OVERRIDE.set(url.trim().trim_end_matches('/').to_string());
+}
+
 pub struct TruyenFull {
     base: OnceLock<String>,
 }
@@ -22,9 +29,16 @@ impl TruyenFull {
         if let Some(b) = self.base.get() {
             return Ok(b);
         }
-        // override thủ công: NOVEL_TRUYENFULL_BASE=https://truyenfull.xxx
-        let base = match std::env::var("NOVEL_TRUYENFULL_BASE") {
-            Ok(custom) if !custom.trim().is_empty() => custom.trim().trim_end_matches('/').to_string(),
+        // override thủ công qua env hoặc --domain:
+        //   NOVEL_TRUYENFULL_BASE / NOVEL_TRUYENFULL_URL = https://truyenfull.xxx
+        let custom = OVERRIDE
+            .get()
+            .cloned()
+            .or_else(|| std::env::var("NOVEL_TRUYENFULL_BASE").ok())
+            .or_else(|| std::env::var("NOVEL_TRUYENFULL_URL").ok())
+            .or_else(|| std::env::var("NOVEL_DOMAIN").ok());
+        let base = match custom {
+            Some(c) if !c.trim().is_empty() => c.trim().trim_end_matches('/').to_string(),
             _ => {
                 let dir = dirs::data_dir()
                     .unwrap_or_else(|| PathBuf::from("."))
