@@ -56,10 +56,12 @@ fn probe_verified(base: &str, markers: &[&str]) -> bool {
 pub fn resolve_base(candidates: &[&str], markers: &[&str], preferred_file: &Path) -> Result<String> {
     // domain sống lần trước được xếp đầu order
     let mut order: Vec<String> = Vec::new();
+    let mut preferred: Option<String> = None;
     if let Ok(saved) = std::fs::read_to_string(preferred_file) {
         let s = saved.trim().to_string();
         if candidates.contains(&s.as_str()) {
-            order.push(s);
+            order.push(s.clone());
+            preferred = Some(s);
         }
     }
     for c in candidates {
@@ -69,12 +71,16 @@ pub fn resolve_base(candidates: &[&str], markers: &[&str], preferred_file: &Path
         }
     }
 
-    // fast path: domain sống lần trước còn sống → 1 request là đủ,
-    // không phải chờ probe song song toàn bộ
-    if let Some(first) = order.first() {
-        if probe_verified(first, markers) {
-            let _ = std::fs::write(preferred_file, first);
-            return Ok(first.clone());
+    // fast path: CHỈ khi có preferred file — domain đó còn sống thì 1 request
+    // là đủ, không chờ probe song song toàn bộ. Không có preferred file thì
+    // vào thẳng probe song song (tránh chờ timeout ở candidate đầu chết).
+    if let Some(p) = &preferred {
+        if probe_verified(p, markers) {
+            if let Some(dir) = preferred_file.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(preferred_file, p);
+            return Ok(p.clone());
         }
     }
 
