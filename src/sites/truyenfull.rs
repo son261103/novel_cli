@@ -22,11 +22,17 @@ impl TruyenFull {
         if let Some(b) = self.base.get() {
             return Ok(b);
         }
-        let dir = dirs::data_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("novel_cli");
-        let preferred = dir.join("truyenfull_domain.txt");
-        let base = http::resolve_base(self.domains(), &preferred)?;
+        // override thủ công: NOVEL_TRUYENFULL_BASE=https://truyenfull.xxx
+        let base = match std::env::var("NOVEL_TRUYENFULL_BASE") {
+            Ok(custom) if !custom.trim().is_empty() => custom.trim().trim_end_matches('/').to_string(),
+            _ => {
+                let dir = dirs::data_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("novel_cli");
+                let preferred = dir.join("truyenfull_domain.txt");
+                http::resolve_base(self.domains(), MARKERS, &preferred)?
+            }
+        };
         let _ = self.base.set(base);
         Ok(self.base.get().unwrap())
     }
@@ -228,11 +234,27 @@ impl Site for TruyenFull {
 }
 
 const DOMAINS: &[&str] = &[
+    // domain sống gần nhất xếp trước; probe song song nên thứ tự chỉ để ưu tiên
     "https://truyenfull.live",
     "https://truyenfull.vn",
     "https://truyenfull.com",
+    "https://truyenfull.org",
+    "https://truyenfull.vip",
+    "https://truyenfull.cc",
     "https://truyenfull.pro",
     "https://truyenfull.one",
+    "https://truyenfull.net",
+    "https://truyenfull.me",
+    "https://truyenfull.site",
+    "https://truyenfull.online",
+];
+
+/// Marker chứng minh domain đúng là truyenfull gốc (layout cũ),
+/// loại clone/redirect sang site khác.
+const MARKERS: &[&str] = &[
+    "tim-kiem/?tukhoa=",
+    "ajax.php?type=",
+    "list-chapter",
 ];
 
 fn first_text(html: &Html, sel: &str) -> Option<String> {

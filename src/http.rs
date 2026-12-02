@@ -1,4 +1,5 @@
 use std::io::Read;
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -30,22 +31,30 @@ pub fn get(url: &str) -> Result<String> {
     Ok(s)
 }
 
-/// Probe `url`; true nếu có response và body không rỗng.
-pub fn reachable(url: &str) -> bool {
+/// Domain "sống" = trả 200 VÀ body chứa marker của đúng site đó.
+/// Chỉ check HTTP 200 là chưa đủ: nhiều domain truyenfull.* là clone
+/// hoặc redirect sang site khác (truyenhoan.com, etruyen.io...).
+fn probe_verified(base: &str, markers: &[&str]) -> bool {
+    let url = format!("{}/", base.trim_end_matches('/'));
     agent()
-        .get(url)
+        .get(&url)
         .header("User-Agent", USER_AGENT)
         .call()
         .map(|mut r| {
             let mut buf = String::new();
-            r.body_mut().as_reader().read_to_string(&mut buf).is_ok() && !buf.is_empty()
+            if r.body_mut().as_reader().read_to_string(&mut buf).is_err() {
+                return false;
+            }
+            !buf.is_empty() && markers.iter().any(|m| buf.contains(m))
         })
         .unwrap_or(false)
 }
 
-/// Thử lần lượt các base URL, trả về domain đầu tiên phản hồi 200.
-/// `preferred_file` lưu domain sống gần nhất để thử trước ở lần sau.
-pub fn resolve_base(candidates: &[&str], preferred_file: &std::path::Path) -> Result<String> {
+/// Probe TẤT CẢ candidates song song (mỗi request có timeout riêng),
+/// chọn candidate đầu tiên trong `order` verify được marker.
+/// `preferred_file` lưu domain sống gần nhất để được ưu tiên thử trước.
+pub fn resolve_base(candidates: &[&str], markers: &[&str], preferred_file: &Path) -> Result<String> {
+    // domain sống lần trước được xếp đầu order
     let mut order: Vec<String> = Vec::new();
     if let Ok(saved) = std::fs::read_to_string(preferred_file) {
         let s = saved.trim().to_string();
@@ -59,12 +68,28 @@ pub fn resolve_base(candidates: &[&str], preferred_file: &std::path::Path) -> Re
             order.push(s);
         }
     }
-    for base in &order {
-        if reachable(&format!("{}/", base)) {
-            let _ = std::fs::create_dir_all(preferred_file.parent().unwrap());
+
+    // probe song song — domain chết không làm chậm domain sống
+    let ok: Vec<bool> = std::thread::scope(|scope| {
+        let handles: Vec<_> = order
+            .iter()
+            .map(|base| scope.spawn(move || probe_verified(base, markers)))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or(false)).collect()
+    });
+
+    for (base, good) in order.iter().zip(ok) {
+        if good {
+            if let Some(dir) = preferred_file.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
             let _ = std::fs::write(preferred_file, base);
             return Ok(base.clone());
         }
     }
-    anyhow::bail!("không domain nào của site này phản hồi (đã thử: {:?})", candidates)
+    anyhow::bail!(
+        "không domain nào của site phản hồi đúng marker {:?} (đã thử song song: {})",
+        markers,
+        candidates.join(", ")
+    )
 }
