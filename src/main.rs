@@ -37,7 +37,7 @@ struct Cli {
     domain: Option<String>,
 
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -75,7 +75,11 @@ fn main() -> Result<()> {
     if let Some(d) = &cli.domain {
         sites::truyenfull::set_base_override(d);
     }
-    match cli.cmd {
+    let Some(cmd) = cli.cmd else {
+        // `novel` không tham số → TUI tương tác luôn
+        return tui::run_interactive();
+    };
+    match cmd {
         Cmd::Sites => {
             println!("{}", paint(C_LABEL, "Sites hỗ trợ:"));
             for s in site::registry() {
