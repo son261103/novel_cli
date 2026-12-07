@@ -1,5 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -61,6 +63,8 @@ const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧
 const DOUBLE_CLICK_MS: u128 = 450;
 const AUTO_FILL_MAX_PAGES: usize = 4;
 const PREFETCH_MARGIN: usize = 6;
+const PARALLEL_PAGES: usize = 6;
+const SEARCH_MAX_PAGES: usize = 8;
 
 // ===================== Async Messages =====================
 
@@ -77,18 +81,27 @@ enum Msg {
         auto_fill: bool,
         result: std::result::Result<(Vec<Story>, usize), String>,
     },
-    Search {
+    SearchPage {
         request_id: u64,
         query: String,
+        append: bool,
+        done: bool,
         result: std::result::Result<Vec<SiteStory>, String>,
         back: Option<Back>,
     },
-    Chapters {
+    ChaptersFirst {
         request_id: u64,
-        result: std::result::Result<Vec<Chapter>, String>,
+        result: std::result::Result<(Vec<Chapter>, usize), String>,
+    },
+    ChaptersBatch {
+        story_req_id: u64,
+        chapters: Vec<Chapter>,
+        loaded_pages: usize,
+        total_pages: usize,
+        done: bool,
     },
     Chapter {
-        request_id: u64,
+        story_req_id: u64,
         index: usize,
         result: std::result::Result<String, String>,
     },
@@ -259,16 +272,23 @@ impl HomeState {
 }
 
 struct ReaderState {
+    story_req_id: u64,
     site: Box<dyn Site>,
     story: Story,
     chapters: Vec<Chapter>,
+    chapter_urls: HashSet<String>,
+    chapters_loading: bool,
+    chapters_loaded_pages: usize,
+    chapters_total_pages: usize,
+    cancel_chapters: Arc<AtomicBool>,
     sel: usize,
     toc_cursor: usize,
     toc_state: ListState,
     show_toc: bool,
     content: Option<String>,
     content_loading: bool,
-    request_id: u64,
+    chapter_cache: HashMap<usize, String>,
+    prefetching: HashSet<usize>,
     scroll: u16,
     wrapped_cache: Option<(usize, Vec<Line<'static>>)>,
     back: Option<Back>,
@@ -278,6 +298,14 @@ impl ReaderState {
     fn invalidate_cache(&mut self) {
         self.wrapped_cache = None;
     }
+}
+
+fn chapter_url_key(url: &str) -> String {
+    url.split('#')
+        .next()
+        .unwrap_or(url)
+        .trim_end_matches('/')
+        .to_string()
 }
 
 enum Screen {
@@ -385,21 +413,35 @@ pub fn run(site: &dyn Site, story: &Story, chapters: &[Chapter]) -> Result<()> {
     run_tui(move |tx| {
         let mut toc_state = ListState::default();
         let content_loading = !chapters.is_empty();
+        let chapter_urls: HashSet<String> =
+            chapters.iter().map(|c| chapter_url_key(&c.url)).collect();
+        let mut prefetching = HashSet::new();
         if let Some(first) = chapters.first() {
             toc_state.select(Some(0));
             spawn_chapter(tx, site.clone_site(), first.clone(), 0, 1);
+            if let Some(second) = chapters.get(1) {
+                prefetching.insert(1);
+                spawn_chapter(tx, site.clone_site(), second.clone(), 1, 1);
+            }
         }
         Screen::Reader(ReaderState {
+            story_req_id: 1,
             site,
             story,
             chapters,
+            chapter_urls,
+            chapters_loading: false,
+            chapters_loaded_pages: 1,
+            chapters_total_pages: 1,
+            cancel_chapters: Arc::new(AtomicBool::new(false)),
             sel: 0,
             toc_cursor: 0,
             toc_state,
             show_toc: true,
             content: None,
             content_loading,
-            request_id: 1,
+            chapter_cache: HashMap::new(),
+            prefetching,
             scroll: 0,
             wrapped_cache: None,
             back: None,
@@ -679,8 +721,12 @@ fn open_story(
     let site2 = site.clone_site();
     let story2 = story.clone();
     std::thread::spawn(move || {
-        let result = site2.chapters(&story2).map_err(|e| e.to_string());
-        let _ = tx2.send(Msg::Chapters { request_id, result });
+        // Chỉ tải trang 1 mục lục (1 request duy nhất) để mở màn đọc tức thì;
+        // các trang mục lục còn lại sẽ tự stream song song ở nền.
+        let result = site2
+            .chapters_first_page(&story2)
+            .map_err(|e| e.to_string());
+        let _ = tx2.send(Msg::ChaptersFirst { request_id, result });
     });
     Screen::LoadingStory {
         request_id,
@@ -690,8 +736,23 @@ fn open_story(
     }
 }
 
+fn reader_prefetch_next(tx: &Sender<Msg>, r: &mut ReaderState) {
+    let next = r.sel + 1;
+    if next < r.chapters.len()
+        && !r.chapter_cache.contains_key(&next)
+        && r.prefetching.insert(next)
+    {
+        spawn_chapter(
+            tx,
+            r.site.clone_site(),
+            r.chapters[next].clone(),
+            next,
+            r.story_req_id,
+        );
+    }
+}
+
 fn reader_goto_chapter(app: &mut App, new_sel: usize) {
-    let req_id = app.next_id();
     let tx = app.tx.clone();
     if let Screen::Reader(r) = &mut app.screen {
         if new_sel >= r.chapters.len() {
@@ -700,17 +761,47 @@ fn reader_goto_chapter(app: &mut App, new_sel: usize) {
         r.sel = new_sel;
         r.toc_cursor = new_sel;
         r.toc_state.select(Some(new_sel));
-        r.content = None;
-        r.content_loading = true;
-        r.request_id = req_id;
         r.scroll = 0;
         r.invalidate_cache();
+
+        if let Some(cached) = r.chapter_cache.get(&new_sel).cloned() {
+            r.content = Some(cached);
+            r.content_loading = false;
+        } else {
+            r.content = None;
+            r.content_loading = true;
+            r.prefetching.insert(new_sel);
+            spawn_chapter(
+                &tx,
+                r.site.clone_site(),
+                r.chapters[new_sel].clone(),
+                new_sel,
+                r.story_req_id,
+            );
+        }
+        reader_prefetch_next(&tx, r);
+    }
+}
+
+fn reader_reload_chapter(app: &mut App) {
+    let tx = app.tx.clone();
+    if let Screen::Reader(r) = &mut app.screen {
+        if r.sel >= r.chapters.len() {
+            return;
+        }
+        let sel = r.sel;
+        r.chapter_cache.remove(&sel);
+        r.content = None;
+        r.content_loading = true;
+        r.scroll = 0;
+        r.invalidate_cache();
+        r.prefetching.insert(sel);
         spawn_chapter(
             &tx,
             r.site.clone_site(),
-            r.chapters[new_sel].clone(),
-            new_sel,
-            req_id,
+            r.chapters[sel].clone(),
+            sel,
+            r.story_req_id,
         );
     }
 }
@@ -724,6 +815,7 @@ fn leave_reader(app: &mut App) {
         },
     );
     if let Screen::Reader(r) = cur {
+        r.cancel_chapters.store(true, Ordering::Relaxed);
         if let Some(back) = r.back {
             app.screen = back.into_screen();
         } else {
@@ -1197,7 +1289,7 @@ fn handle_key_reader(app: &mut App, key: KeyEvent) {
         }
         KeyCode::Char('r') | KeyCode::Enter => {
             if nchaps > 0 {
-                reader_goto_chapter(app, sel);
+                reader_reload_chapter(app);
             }
         }
         KeyCode::Char(c) if c.is_ascii_digit() => {
@@ -1453,7 +1545,7 @@ fn handle_mouse_click(app: &mut App, col: u16, row: u16) {
                 .is_some_and(|rc| rect_contains(rc, col, row))
             {
                 if nchaps > 0 {
-                    reader_goto_chapter(app, cur_sel);
+                    reader_reload_chapter(app);
                 }
                 return;
             }
@@ -1658,9 +1750,11 @@ fn handle_msg(app: &mut App, msg: Msg) {
             }
         }
 
-        Msg::Search {
+        Msg::SearchPage {
             request_id,
             query,
+            append,
+            done,
             result,
             back,
         } => {
@@ -1676,28 +1770,50 @@ fn handle_msg(app: &mut App, msg: Msg) {
             {
                 if *cur_req == request_id {
                     *cur_q = query;
-                    *loading = false;
-                    *result_back = back;
+                    if done {
+                        *loading = false;
+                    }
+                    if back.is_some() {
+                        *result_back = back;
+                    }
                     match result {
                         Ok(v) => {
-                            *items = v;
-                            if items.is_empty() {
-                                list_state.select(None);
-                                *note = "Không tìm thấy truyện phù hợp.".to_string();
+                            if append {
+                                let mut seen: HashSet<String> =
+                                    items.iter().map(|(_, st)| st.slug.clone()).collect();
+                                for item in v {
+                                    if seen.insert(item.1.slug.clone()) {
+                                        items.push(item);
+                                    }
+                                }
+                                if list_state.selected().is_none() && !items.is_empty() {
+                                    list_state.select(Some(0));
+                                }
                             } else {
-                                list_state.select(Some(0));
+                                *items = v;
+                                if items.is_empty() {
+                                    list_state.select(None);
+                                } else {
+                                    list_state.select(Some(0));
+                                }
+                            }
+                            if items.is_empty() && done {
+                                *note = "Không tìm thấy truyện phù hợp.".to_string();
+                            } else if !items.is_empty() {
                                 note.clear();
                             }
                         }
                         Err(e) => {
-                            *note = format!("Lỗi tìm kiếm: {e}");
+                            if items.is_empty() {
+                                *note = format!("Lỗi tìm kiếm: {e}");
+                            }
                         }
                     }
                 }
             }
         }
 
-        Msg::Chapters { request_id, result } => {
+        Msg::ChaptersFirst { request_id, result } => {
             let matches_loading = matches!(
                 &app.screen,
                 Screen::LoadingStory { request_id: rid, .. } if *rid == request_id
@@ -1714,25 +1830,68 @@ fn handle_msg(app: &mut App, msg: Msg) {
             );
             if let Screen::LoadingStory { site, story, back, .. } = cur {
                 match result {
-                    Ok(chapters) => {
-                        let chap_req = app.next_id();
+                    Ok((chapters, total_pages)) => {
+                        let story_req_id = app.next_id();
                         let mut toc_state = ListState::default();
                         let content_loading = !chapters.is_empty();
+                        let chapter_urls: HashSet<String> =
+                            chapters.iter().map(|c| chapter_url_key(&c.url)).collect();
+                        let mut prefetching = HashSet::new();
+
                         if let Some(first) = chapters.first() {
                             toc_state.select(Some(0));
-                            spawn_chapter(&app.tx, site.clone_site(), first.clone(), 0, chap_req);
+                            prefetching.insert(0);
+                            spawn_chapter(
+                                &app.tx,
+                                site.clone_site(),
+                                first.clone(),
+                                0,
+                                story_req_id,
+                            );
+                            if let Some(second) = chapters.get(1) {
+                                prefetching.insert(1);
+                                spawn_chapter(
+                                    &app.tx,
+                                    site.clone_site(),
+                                    second.clone(),
+                                    1,
+                                    story_req_id,
+                                );
+                            }
                         }
+
+                        let cancel_chapters = Arc::new(AtomicBool::new(false));
+                        let total_pages = total_pages.max(1);
+                        let chapters_loading = total_pages > 1;
+                        if chapters_loading {
+                            spawn_chapters_remaining(
+                                &app.tx,
+                                site.clone_site(),
+                                story.clone(),
+                                total_pages,
+                                story_req_id,
+                                Arc::clone(&cancel_chapters),
+                            );
+                        }
+
                         app.screen = Screen::Reader(ReaderState {
+                            story_req_id,
                             site,
                             story,
                             chapters,
+                            chapter_urls,
+                            chapters_loading,
+                            chapters_loaded_pages: 1,
+                            chapters_total_pages: total_pages,
+                            cancel_chapters,
                             sel: 0,
                             toc_cursor: 0,
                             toc_state,
                             show_toc: true,
                             content: None,
                             content_loading,
-                            request_id: chap_req,
+                            chapter_cache: HashMap::new(),
+                            prefetching,
                             scroll: 0,
                             wrapped_cache: None,
                             back: Some(back),
@@ -1755,16 +1914,65 @@ fn handle_msg(app: &mut App, msg: Msg) {
             }
         }
 
+        Msg::ChaptersBatch {
+            story_req_id,
+            chapters,
+            loaded_pages,
+            total_pages,
+            done,
+        } => {
+            let tx = app.tx.clone();
+            if let Screen::Reader(r) = &mut app.screen {
+                if r.story_req_id == story_req_id {
+                    let old_len = r.chapters.len();
+                    for mut ch in chapters {
+                        let key = chapter_url_key(&ch.url);
+                        if r.chapter_urls.insert(key) {
+                            ch.index = r.chapters.len() + 1;
+                            r.chapters.push(ch);
+                        }
+                    }
+                    r.chapters_loaded_pages = loaded_pages;
+                    r.chapters_total_pages = total_pages.max(1);
+                    if done {
+                        r.chapters_loading = false;
+                    }
+                    // Nếu đang đứng ở chương cuối của trang cũ và vừa có thêm chương mới → cập nhật dòng cuối & prefetch
+                    if r.chapters.len() > old_len && r.sel + 1 == old_len {
+                        r.invalidate_cache();
+                        reader_prefetch_next(&tx, r);
+                    }
+                }
+            }
+        }
+
         Msg::Chapter {
-            request_id,
+            story_req_id,
             index,
             result,
         } => {
+            let tx = app.tx.clone();
             if let Screen::Reader(r) = &mut app.screen {
-                if r.request_id == request_id && r.sel == index {
-                    r.content_loading = false;
-                    r.content = Some(result.unwrap_or_else(|e| format!("Lỗi tải chương: {e}")));
-                    r.invalidate_cache();
+                if r.story_req_id == story_req_id {
+                    r.prefetching.remove(&index);
+                    match result {
+                        Ok(text) => {
+                            r.chapter_cache.insert(index, text.clone());
+                            if r.sel == index {
+                                r.content_loading = false;
+                                r.content = Some(text);
+                                r.invalidate_cache();
+                                reader_prefetch_next(&tx, r);
+                            }
+                        }
+                        Err(e) => {
+                            if r.sel == index {
+                                r.content_loading = false;
+                                r.content = Some(format!("Lỗi tải chương: {e}"));
+                                r.invalidate_cache();
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1815,13 +2023,21 @@ fn spawn_browse_mode(
 fn spawn_search(tx: &Sender<Msg>, request_id: u64, query: String, back: Option<Back>) {
     let tx = tx.clone();
     std::thread::spawn(move || {
-        let mut out = Vec::new();
+        // Gửi trang 1 ngay lập tức để hiện kết quả trong < 0.5s,
+        // rồi tải song song các trang kế (tối đa SEARCH_MAX_PAGES) ở nền.
+        let mut first_batch = Vec::new();
         let mut first_err = None;
+        let mut more_sites: Vec<(Box<dyn Site>, usize)> = Vec::new();
+
         for s in registry() {
-            match s.search_all(&query) {
-                Ok(v) => {
-                    for st in v {
-                        out.push((s.id(), st));
+            match s.search_page_with_total(&query, 1) {
+                Ok((stories, total_pages)) => {
+                    for st in stories {
+                        first_batch.push((s.id(), st));
+                    }
+                    let capped = total_pages.min(SEARCH_MAX_PAGES);
+                    if capped > 1 {
+                        more_sites.push((s, capped));
                     }
                 }
                 Err(e) => {
@@ -1831,21 +2047,126 @@ fn spawn_search(tx: &Sender<Msg>, request_id: u64, query: String, back: Option<B
                 }
             }
         }
-        let result = if out.is_empty() {
+
+        let has_more = !more_sites.is_empty();
+        let first_res = if first_batch.is_empty() {
             if let Some(err) = first_err {
                 Err(err)
             } else {
-                Ok(out)
+                Ok(first_batch)
             }
         } else {
-            Ok(out)
+            Ok(first_batch)
         };
-        let _ = tx.send(Msg::Search {
+        let _ = tx.send(Msg::SearchPage {
             request_id,
-            query,
-            result,
+            query: query.clone(),
+            append: false,
+            done: !has_more,
+            result: first_res,
             back,
         });
+
+        if !has_more {
+            return;
+        }
+
+        for (site, total_pages) in more_sites {
+            let pages: Vec<usize> = (2..=total_pages).collect();
+            for chunk in pages.chunks(PARALLEL_PAGES) {
+                let batch: Vec<Vec<SiteStory>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = chunk
+                        .iter()
+                        .map(|&page| {
+                            let s = site.clone_site();
+                            let q = query.clone();
+                            scope.spawn(move || {
+                                s.search_page_with_total(&q, page)
+                                    .map(|(v, _)| v.into_iter().map(|st| (s.id(), st)).collect())
+                                    .unwrap_or_default()
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or_default())
+                        .collect()
+                });
+                let flattened: Vec<SiteStory> = batch.into_iter().flatten().collect();
+                if flattened.is_empty() {
+                    break;
+                }
+                let _ = tx.send(Msg::SearchPage {
+                    request_id,
+                    query: query.clone(),
+                    append: true,
+                    done: false,
+                    result: Ok(flattened),
+                    back: None,
+                });
+            }
+        }
+
+        let _ = tx.send(Msg::SearchPage {
+            request_id,
+            query,
+            append: true,
+            done: true,
+            result: Ok(vec![]),
+            back: None,
+        });
+    });
+}
+
+fn spawn_chapters_remaining(
+    tx: &Sender<Msg>,
+    site: Box<dyn Site>,
+    story: Story,
+    total_pages: usize,
+    story_req_id: u64,
+    cancel: Arc<AtomicBool>,
+) {
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let pages: Vec<usize> = (2..=total_pages).collect();
+        let mut loaded = 1usize;
+
+        for chunk in pages.chunks(PARALLEL_PAGES) {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let batch: Vec<Vec<Chapter>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|&page| {
+                        let s = site.clone_site();
+                        let st = story.clone();
+                        scope.spawn(move || s.chapters_page(&st, page).unwrap_or_default())
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            loaded += chunk.len();
+            let chapters: Vec<Chapter> = batch.into_iter().flatten().collect();
+            let empty_chunk = chapters.is_empty();
+            let done = empty_chunk || loaded >= total_pages;
+            let _ = tx.send(Msg::ChaptersBatch {
+                story_req_id,
+                chapters,
+                loaded_pages: loaded.min(total_pages),
+                total_pages,
+                done,
+            });
+            if done {
+                return;
+            }
+        }
     });
 }
 
@@ -1854,13 +2175,13 @@ fn spawn_chapter(
     site: Box<dyn Site>,
     chapter: Chapter,
     index: usize,
-    request_id: u64,
+    story_req_id: u64,
 ) {
     let tx = tx.clone();
     std::thread::spawn(move || {
         let result = site.chapter_text(&chapter).map_err(|e| e.to_string());
         let _ = tx.send(Msg::Chapter {
-            request_id,
+            story_req_id,
             index,
             result,
         });
@@ -2996,23 +3317,30 @@ fn draw_results(
     }
 
     // List box
+    let mut res_title = vec![
+        Span::styled(" 🔍 ", Style::default().fg(theme::TEAL)),
+        Span::styled(
+            format!("Kết quả tìm kiếm ({}) ", items.len()),
+            Style::default()
+                .fg(theme::CYAN)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if loading && !items.is_empty() {
+        res_title.push(Span::styled(
+            format!(" {} Đang tải thêm... ", SPINNER[frame_idx % SPINNER.len()]),
+            Style::default().fg(theme::GOLD),
+        ));
+    }
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme::TEAL))
-        .title(Line::from(vec![
-            Span::styled(" 🔍 ", Style::default().fg(theme::TEAL)),
-            Span::styled(
-                format!("Kết quả tìm kiếm ({}) ", items.len()),
-                Style::default()
-                    .fg(theme::CYAN)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
+        .title(Line::from(res_title));
     let inner = block.inner(layout[1]);
     f.render_widget(block, layout[1]);
 
-    if loading {
+    if loading && items.is_empty() {
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(
@@ -3245,17 +3573,38 @@ fn draw_reader(
     // ---- Left Panel: Mục lục ----
     if let Some(toc_rect) = toc_area {
         hits.reader_toc_area = toc_rect;
+        let mut toc_title = vec![
+            Span::styled(
+                " 📑 Mục lục ",
+                Style::default()
+                    .fg(theme::LAVENDER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                if reader.chapters_loading {
+                    format!("({}…) ", reader.chapters.len())
+                } else {
+                    format!("({}) ", reader.chapters.len())
+                },
+                Style::default().fg(theme::TEXT_MUTED),
+            ),
+        ];
+        if reader.chapters_loading {
+            toc_title.push(Span::styled(
+                format!(
+                    "{} {}/{} ",
+                    SPINNER[frame_idx % SPINNER.len()],
+                    reader.chapters_loaded_pages,
+                    reader.chapters_total_pages
+                ),
+                Style::default().fg(theme::GOLD),
+            ));
+        }
         let toc_block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(theme::BORDER))
-            .title(Line::from(vec![
-                Span::styled(" 📑 Mục lục ", Style::default().fg(theme::LAVENDER).add_modifier(Modifier::BOLD)),
-                Span::styled(
-                    format!("({}) ", reader.chapters.len()),
-                    Style::default().fg(theme::TEXT_MUTED),
-                ),
-            ]));
+            .title(Line::from(toc_title));
         let toc_inner = toc_block.inner(toc_rect);
         f.render_widget(toc_block, toc_rect);
 
@@ -3325,14 +3674,20 @@ fn draw_reader(
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme::BORDER_FOCUS))
         .title(Line::from(vec![
-            Span::styled(" ✦ ", Style::default().fg(theme::GOLD)),
             Span::styled(
-                truncate_ellipsis(ch_title, body_area.width.saturating_sub(14) as usize),
+                " 📖 Nội dung ",
                 Style::default()
                     .fg(theme::CYAN)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw(" "),
+            Span::styled(
+                if reader.chapters_loading {
+                    format!("Chương {}/{}… ", reader.sel + 1, reader.chapters.len())
+                } else {
+                    format!("Chương {}/{} ", reader.sel + 1, reader.chapters.len())
+                },
+                Style::default().fg(theme::TEXT_MUTED),
+            ),
         ]));
     let body_inner = body_block.inner(body_area);
     f.render_widget(body_block, body_area);
@@ -3631,7 +3986,11 @@ fn draw_reader_top_bar(
     // Ở giữa: Tên truyện + số chương
     let mid_w = rx.saturating_sub(x + 1);
     if mid_w > 6 {
-        let chap_badge = format!("  {}/{} ", reader.sel + 1, reader.chapters.len());
+        let chap_badge = if reader.chapters_loading {
+            format!("  {}/{}… ", reader.sel + 1, reader.chapters.len())
+        } else {
+            format!("  {}/{} ", reader.sel + 1, reader.chapters.len())
+        };
         let title_max = (mid_w as usize).saturating_sub(display_width(&chap_badge) + 1);
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -4438,6 +4797,109 @@ mod tests {
             assert_eq!(home.selected(), 0);
         } else {
             panic!("phải đang ở màn Home");
+        }
+    }
+
+    #[test]
+    fn reader_title_is_not_duplicated_and_streams_chapters() {
+        use ratatui::backend::TestBackend;
+
+        let site = find_site("truyenfull").unwrap();
+        let story = Story {
+            slug: "test-story".to_string(),
+            url: "https://example.com/test-story/".to_string(),
+            title: "Thần Đạo Hoang Vũ".to_string(),
+            cover: None,
+            author: Some("Tác Giả".to_string()),
+            description: None,
+            status: None,
+            genres: vec![],
+            latest_chapter: None,
+        };
+        let ch1 = Chapter {
+            index: 1,
+            title: "Chương 1: Phá đỉnh (1)".to_string(),
+            url: "https://example.com/test-story/chuong-1/".to_string(),
+        };
+        let (tx, rx) = channel();
+        let mut toc_state = ListState::default();
+        toc_state.select(Some(0));
+        let mut chapter_urls = HashSet::new();
+        chapter_urls.insert(chapter_url_key(&ch1.url));
+
+        let mut app = App {
+            screen: Screen::Reader(ReaderState {
+                story_req_id: 7,
+                site,
+                story,
+                chapters: vec![ch1],
+                chapter_urls,
+                chapters_loading: true,
+                chapters_loaded_pages: 1,
+                chapters_total_pages: 32,
+                cancel_chapters: Arc::new(AtomicBool::new(false)),
+                sel: 0,
+                toc_cursor: 0,
+                toc_state,
+                show_toc: true,
+                content: Some("Nội dung chương 1 rất rõ ràng.".to_string()),
+                content_loading: false,
+                chapter_cache: HashMap::new(),
+                prefetching: HashSet::new(),
+                scroll: 0,
+                wrapped_cache: None,
+                back: None,
+            }),
+            rx,
+            tx,
+            frame: 0,
+            next_req_id: 10,
+            hits: LayoutHits::default(),
+            last_click: None,
+            quit: false,
+        };
+
+        let backend = TestBackend::new(110, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let buf = terminal.backend().buffer();
+        let rendered: String = buf.content().iter().map(|c| c.symbol()).collect();
+        // Tiêu đề chương với dấu "✦ " chỉ được xuất hiện DUY NHẤT 1 lần!
+        assert_eq!(
+            rendered.matches("✦ Chương 1: Phá đỉnh (1)").count(),
+            1,
+            "Tiêu đề chương không được lặp lại 2 lần"
+        );
+
+        // Stream thêm batch chương 2..3 → nối tiếp không đổi sel
+        handle_msg(
+            &mut app,
+            Msg::ChaptersBatch {
+                story_req_id: 7,
+                chapters: vec![
+                    Chapter {
+                        index: 2,
+                        title: "Chương 2: Khởi hành".to_string(),
+                        url: "https://example.com/test-story/chuong-2/".to_string(),
+                    },
+                    Chapter {
+                        index: 3,
+                        title: "Chương 3: Đột phá".to_string(),
+                        url: "https://example.com/test-story/chuong-3/".to_string(),
+                    },
+                ],
+                loaded_pages: 32,
+                total_pages: 32,
+                done: true,
+            },
+        );
+        if let Screen::Reader(r) = &app.screen {
+            assert_eq!(r.chapters.len(), 3);
+            assert_eq!(r.sel, 0);
+            assert!(!r.chapters_loading);
+        } else {
+            panic!("phải đang ở màn Reader");
         }
     }
 }

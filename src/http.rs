@@ -32,28 +32,31 @@ pub fn get(url: &str) -> Result<String> {
 }
 
 /// Domain "sống" = trả 200 VÀ body chứa marker của đúng site đó.
-/// Chỉ check HTTP 200 là chưa đủ: nhiều domain truyenfull.* là clone
-/// hoặc redirect sang site khác (truyenhoan.com, etruyen.io...).
-fn probe_verified(base: &str, markers: &[&str]) -> bool {
+/// Trả về luôn HTML trang chủ để tái sử dụng, tránh GET trang chủ 2 lần lúc khởi động.
+fn probe_verified_body(base: &str, markers: &[&str]) -> Option<String> {
     let url = format!("{}/", base.trim_end_matches('/'));
-    agent()
+    let mut r = agent()
         .get(&url)
         .header("User-Agent", USER_AGENT)
+        .header("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.8")
         .call()
-        .map(|mut r| {
-            let mut buf = String::new();
-            if r.body_mut().as_reader().read_to_string(&mut buf).is_err() {
-                return false;
-            }
-            !buf.is_empty() && markers.iter().any(|m| buf.contains(m))
-        })
-        .unwrap_or(false)
+        .ok()?;
+    let mut buf = String::new();
+    r.body_mut().as_reader().read_to_string(&mut buf).ok()?;
+    if !buf.is_empty() && markers.iter().any(|m| buf.contains(m)) {
+        Some(buf)
+    } else {
+        None
+    }
 }
 
 /// Probe TẤT CẢ candidates song song (mỗi request có timeout riêng),
-/// chọn candidate đầu tiên trong `order` verify được marker.
-/// `preferred_file` lưu domain sống gần nhất để được ưu tiên thử trước.
-pub fn resolve_base(candidates: &[&str], markers: &[&str], preferred_file: &Path) -> Result<String> {
+/// chọn candidate đầu tiên trong `order` verify được marker và trả luôn `(base, homepage_html)`.
+pub fn resolve_base_with_body(
+    candidates: &[&str],
+    markers: &[&str],
+    preferred_file: &Path,
+) -> Result<(String, String)> {
     // domain sống lần trước được xếp đầu order
     let mut order: Vec<String> = Vec::new();
     let mut preferred: Option<String> = None;
@@ -72,34 +75,36 @@ pub fn resolve_base(candidates: &[&str], markers: &[&str], preferred_file: &Path
     }
 
     // fast path: CHỈ khi có preferred file — domain đó còn sống thì 1 request
-    // là đủ, không chờ probe song song toàn bộ. Không có preferred file thì
-    // vào thẳng probe song song (tránh chờ timeout ở candidate đầu chết).
+    // là đủ, không chờ probe song song toàn bộ.
     if let Some(p) = &preferred {
-        if probe_verified(p, markers) {
+        if let Some(body) = probe_verified_body(p, markers) {
             if let Some(dir) = preferred_file.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
             let _ = std::fs::write(preferred_file, p);
-            return Ok(p.clone());
+            return Ok((p.clone(), body));
         }
     }
 
     // probe song song — domain chết không làm chậm domain sống
-    let ok: Vec<bool> = std::thread::scope(|scope| {
+    let bodies: Vec<Option<String>> = std::thread::scope(|scope| {
         let handles: Vec<_> = order
             .iter()
-            .map(|base| scope.spawn(move || probe_verified(base, markers)))
+            .map(|base| scope.spawn(move || probe_verified_body(base, markers)))
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or(false)).collect()
+        handles
+            .into_iter()
+            .map(|h| h.join().ok().flatten())
+            .collect()
     });
 
-    for (base, good) in order.iter().zip(ok) {
-        if good {
+    for (base, body) in order.iter().zip(bodies) {
+        if let Some(html) = body {
             if let Some(dir) = preferred_file.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
             let _ = std::fs::write(preferred_file, base);
-            return Ok(base.clone());
+            return Ok((base.clone(), html));
         }
     }
     anyhow::bail!(
@@ -107,4 +112,9 @@ pub fn resolve_base(candidates: &[&str], markers: &[&str], preferred_file: &Path
         markers,
         candidates.join(", ")
     )
+}
+
+#[allow(dead_code)]
+pub fn resolve_base(candidates: &[&str], markers: &[&str], preferred_file: &Path) -> Result<String> {
+    Ok(resolve_base_with_body(candidates, markers, preferred_file)?.0)
 }

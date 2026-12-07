@@ -33,9 +33,26 @@ pub trait Site: Send + Sync {
     fn domains(&self) -> &'static [&'static str];
 
     fn search(&self, query: &str) -> Result<Vec<Story>>;
+    /// Tìm 1 trang kết quả (1-based) cùng tổng số trang để hỗ trợ stream nhanh trên TUI.
+    fn search_page_with_total(&self, query: &str, page: usize) -> Result<(Vec<Story>, usize)> {
+        if page <= 1 {
+            Ok((self.search(query)?, 1))
+        } else {
+            Ok((vec![], 1))
+        }
+    }
     /// slug có thể là slug trần hoặc URL đầy đủ.
     fn story(&self, slug_or_url: &str) -> Result<Story>;
     fn chapters(&self, story: &Story) -> Result<Vec<Chapter>>;
+    /// Lấy nhanh trang 1 danh sách chương cùng tổng số trang (dùng để mở Reader tức thì).
+    fn chapters_first_page(&self, story: &Story) -> Result<(Vec<Chapter>, usize)> {
+        Ok((self.chapters(story)?, 1))
+    }
+    /// Lấy 1 trang danh sách chương (page >= 2) để tải nối tiếp ở nền.
+    fn chapters_page(&self, story: &Story, page: usize) -> Result<Vec<Chapter>> {
+        let _ = (story, page);
+        Ok(vec![])
+    }
     /// Clone boxed của site (site stateless → clone qua registry).
     fn clone_site(&self) -> Box<dyn Site> {
         find_site(self.id()).expect("site id phải có trong registry")

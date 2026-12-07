@@ -20,6 +20,10 @@ pub fn set_base_override(url: &str) {
 /// Base domain resolve MỘT LẦN cho cả process — mọi instance chia sẻ,
 /// tránh probe lại 12 domain mỗi lần clone_site/find_site.
 static BASE: OnceLock<String> = OnceLock::new();
+/// Giữ lại HTML trang chủ đã tải lúc probe domain để `listings()` dùng ngay không cần GET lần 2.
+static HOME_HTML: OnceLock<String> = OnceLock::new();
+
+const PARALLEL_BATCH: usize = 6;
 
 pub struct TruyenFull;
 
@@ -47,7 +51,9 @@ impl TruyenFull {
                     .unwrap_or_else(|| PathBuf::from("."))
                     .join("novel_cli");
                 let preferred = dir.join("truyenfull_domain.txt");
-                http::resolve_base(self.domains(), MARKERS, &preferred)?
+                let (b, html) = http::resolve_base_with_body(self.domains(), MARKERS, &preferred)?;
+                let _ = HOME_HTML.set(html);
+                b
             }
         };
         let _ = BASE.set(base);
@@ -110,6 +116,11 @@ impl Site for TruyenFull {
         Ok(stories)
     }
 
+    fn search_page_with_total(&self, query: &str, page: usize) -> Result<(Vec<Story>, usize)> {
+        let (_, stories, total) = self.search_page(query, page.max(1))?;
+        Ok((stories, total))
+    }
+
     fn search_all(&self, query: &str) -> Result<Vec<Story>> {
         let (base, mut out, total_pages) = self.search_page(query, 1)?;
         let query_url = format!(
@@ -118,14 +129,38 @@ impl Site for TruyenFull {
             urlencoding(query)
         );
         let mut seen: HashSet<String> = out.iter().map(|s| s.slug.clone()).collect();
-        for page in 2..=total_pages {
-            let url = format!("{query_url}&page={page}");
-            let html = Html::parse_document(&http::get(&url)?);
-            let base = self.base()?.to_string();
-            for story in parse_items(&html, &base) {
-                if seen.insert(story.slug.clone()) {
-                    out.push(story);
+        let pages: Vec<usize> = (2..=total_pages).collect();
+        for chunk in pages.chunks(PARALLEL_BATCH) {
+            let batch: Vec<Result<Vec<Story>>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|&page| {
+                        let url = format!("{query_url}&page={page}");
+                        let base = base.clone();
+                        scope.spawn(move || {
+                            let html = Html::parse_document(&http::get(&url)?);
+                            Ok(parse_items(&html, &base))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("worker panic")))
+                    })
+                    .collect()
+            });
+            let before = out.len();
+            for res in batch {
+                for story in res? {
+                    if seen.insert(story.slug.clone()) {
+                        out.push(story);
+                    }
                 }
+            }
+            if out.len() == before {
+                break;
             }
         }
         Ok(out)
@@ -138,25 +173,17 @@ impl Site for TruyenFull {
         }
         let Ok(base) = self.base() else { return vec![] };
         let base = base.trim_end_matches('/').to_string();
-        let Ok(body) = http::get(&format!("{base}/")) else {
-            return vec![];
+        // Tái sử dụng HTML trang chủ đã tải khi verify domain; không quét 45 trang phụ lúc mở app.
+        let body = if let Some(cached_html) = HOME_HTML.get() {
+            cached_html.clone()
+        } else {
+            let Ok(fetched) = http::get(&format!("{base}/")) else {
+                return vec![];
+            };
+            fetched
         };
         let html = Html::parse_document(&body);
-        let mut found = parse_listings(&html);
-        let mut seen: HashSet<String> = found.iter().map(|(id, _)| id.clone()).collect();
-
-        // Bộ lọc con (vd `hoan`) nằm trên trang từng chuyên mục, không nằm trên trang chủ.
-        let roots: Vec<(String, String)> = found
-            .iter()
-            .filter(|(id, _)| id.matches('/').count() == 1)
-            .cloned()
-            .collect();
-        let extra = discover_listing_filters(&base, roots);
-        for (id, label) in extra {
-            if seen.insert(id.clone()) {
-                found.push((id, label));
-            }
-        }
+        let found = parse_listings(&html);
         if !found.is_empty() {
             let _ = CACHE.set(found.clone());
         }
@@ -265,25 +292,78 @@ impl Site for TruyenFull {
         })
     }
 
-    fn chapters(&self, story: &Story) -> Result<Vec<Chapter>> {
+    fn chapters_first_page(&self, story: &Story) -> Result<(Vec<Chapter>, usize)> {
         let first = Html::parse_document(&http::get(&story.url)?);
         let total_pages = total_pages(&first).max(1);
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-
         collect_chapters(&first, story, &mut out, &mut seen, &|path| self.abs(path));
-        for page in 2..=total_pages {
-            let url = chapter_page_url(&story.url, page);
-            let html = Html::parse_document(&http::get(&url)?);
+        if out.is_empty() {
+            anyhow::bail!("không lấy được danh sách chương");
+        }
+        for (i, chapter) in out.iter_mut().enumerate() {
+            chapter.index = i + 1;
+        }
+        Ok((out, total_pages))
+    }
+
+    fn chapters_page(&self, story: &Story, page: usize) -> Result<Vec<Chapter>> {
+        let url = chapter_page_url(&story.url, page);
+        let html = Html::parse_document(&http::get(&url)?);
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        collect_chapters(&html, story, &mut out, &mut seen, &|path| self.abs(path));
+        Ok(out)
+    }
+
+    fn chapters(&self, story: &Story) -> Result<Vec<Chapter>> {
+        let (mut out, total_pages) = self.chapters_first_page(story)?;
+        let mut seen: HashSet<String> = out
+            .iter()
+            .map(|c| {
+                c.url
+                    .split('#')
+                    .next()
+                    .unwrap_or(&c.url)
+                    .trim_end_matches('/')
+                    .to_string()
+            })
+            .collect();
+
+        let pages: Vec<usize> = (2..=total_pages).collect();
+        for chunk in pages.chunks(PARALLEL_BATCH) {
+            let batch: Vec<Result<Vec<Chapter>>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|&page| scope.spawn(move || self.chapters_page(story, page)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("worker panic")))
+                    })
+                    .collect()
+            });
             let before = out.len();
-            collect_chapters(&html, story, &mut out, &mut seen, &|path| self.abs(path));
+            for res in batch {
+                for chapter in res? {
+                    let key = chapter
+                        .url
+                        .split('#')
+                        .next()
+                        .unwrap_or(&chapter.url)
+                        .trim_end_matches('/')
+                        .to_string();
+                    if seen.insert(key) {
+                        out.push(chapter);
+                    }
+                }
+            }
             // Một số site trả về trang cuối khi page vượt quá; không quét lặp vô ích.
             if out.len() == before {
                 break;
             }
-        }
-        if out.is_empty() {
-            anyhow::bail!("không lấy được danh sách chương");
         }
         for (i, chapter) in out.iter_mut().enumerate() {
             chapter.index = i + 1;
@@ -569,32 +649,6 @@ fn listing_path(listing: &str) -> String {
     } else {
         format!("danh-sach/{listing}")
     }
-}
-
-/// Quét `.filter` + menu trên từng chuyên mục để không bỏ sót bộ lọc con.
-fn discover_listing_filters(base: &str, roots: Vec<(String, String)>) -> Vec<(String, String)> {
-    let base = base.trim_end_matches('/').to_string();
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for (id, _) in roots {
-            let base = base.clone();
-            handles.push(scope.spawn(move || {
-                let url = format!("{base}/{id}/");
-                let Ok(body) = http::get(&url) else {
-                    return vec![];
-                };
-                let html = Html::parse_document(&body);
-                parse_listings(&html)
-            }));
-        }
-        let mut out = Vec::new();
-        for handle in handles {
-            if let Ok(mut found) = handle.join() {
-                out.append(&mut found);
-            }
-        }
-        out
-    })
 }
 
 /// Lấy toàn bộ chuyên mục + thể loại đang có trên menu trang chủ, không giới hạn hardcode.
