@@ -4,10 +4,45 @@ CLI đọc truyện chữ đa nguồn (Rust). Truyện tranh sẽ thêm sau.
 
 ## Cài đặt
 
+### Tải bản chạy sẵn (không cần Rust)
+
+Mở [Releases mới nhất](https://github.com/son261103/novel_cli/releases/latest) và tải file trong mục **Assets** phù hợp với máy:
+
+| Hệ điều hành | File tải về |
+| --- | --- |
+| Windows 10/11 x64 | `novel.exe` |
+| Linux x86_64 | `novel-linux-x86_64.tar.gz` |
+
+**Windows:** chỉ cần tải `novel.exe`, có thể nhấp đúp để mở giao diện đọc truyện. Hoặc mở PowerShell / Windows Terminal tại thư mục chứa file và chạy:
+
+```powershell
+.\novel.exe
+# Xem các lệnh khác
+.\novel.exe --help
+```
+
+**Linux:** giải nén và chạy trong terminal:
+
 ```bash
-cargo install --path . --root ~/.local   # ra lệnh `novel` (cần ~/.local/bin trong PATH)
+tar -xzf novel-linux-x86_64.tar.gz
+./novel
+# Nếu muốn gọi `novel` từ mọi thư mục:
+mkdir -p ~/.local/bin
+install -m 755 novel ~/.local/bin/novel
+```
+
+Cần có `~/.local/bin` trong `PATH` nếu cài theo cách trên. Bản Linux dùng musl với C runtime được liên kết tĩnh để giảm phụ thuộc vào bản glibc của máy người dùng. Hiện các bản tải sẵn dành cho CPU Intel/AMD 64-bit; chưa có bản riêng cho ARM hoặc macOS.
+
+Ứng dụng cần Internet để tải truyện. Không cần tải các file **Source code** nếu chỉ muốn sử dụng. Có thể kiểm tra mã SHA-256 của file tải về bằng `SHA256SUMS` đính kèm mỗi Release.
+
+### Tự build từ mã nguồn
+
+Cần Rust stable và bộ công cụ biên dịch cho hệ điều hành đang dùng.
+
+```bash
+cargo install --path . --locked         # cài lệnh `novel` vào thư mục bin của Cargo
 # hoặc chạy trực tiếp
-cargo run --release -- <lệnh>
+cargo run --release --locked -- <lệnh>
 ```
 
 ## Dùng
@@ -57,7 +92,26 @@ novel --domain https://truyenfull.xxx search "..."
 # hoặc env: NOVEL_TRUYENFULL_BASE / NOVEL_TRUYENFULL_URL / NOVEL_DOMAIN
 ```
 
-Domain sống được cache ở `~/.local/share/novel_cli/truyenfull_domain.txt`.
+Domain sống được cache trong thư mục dữ liệu của hệ điều hành: `~/.local/share/novel_cli/truyenfull_domain.txt` trên Linux (mặc định), `%APPDATA%\novel_cli\truyenfull_domain.txt` trên Windows.
+
+## Phát hành trên GitHub
+
+Workflow [Build and release](https://github.com/son261103/novel_cli/actions/workflows/release.yml) tự chạy khi push lên `main` hoặc mở pull request vào `main`: chạy test, build và kiểm tra khởi động trên cả Linux lẫn Windows. Bản build thử tải được ở mục **Artifacts** của lần chạy trong tab **Actions** (cần đăng nhập GitHub).
+
+Để phát hành cho mọi người tải trong **Releases**:
+
+1. Cập nhật `version` trong `Cargo.toml`, chạy `cargo check` để cập nhật `Cargo.lock` nếu đổi phiên bản.
+2. Commit và push thay đổi lên `main`.
+3. Tạo tag khớp với phiên bản trong `Cargo.toml` rồi push tag. Ví dụ cho phiên bản `0.1.0`:
+
+   ```bash
+   git tag -a v0.1.0 -m "Release v0.1.0"
+   git push origin v0.1.0
+   ```
+
+Chỉ khi cả hai bản build và test thành công, workflow mới công bố Release với `novel.exe`, `novel-linux-x86_64.tar.gz` và `SHA256SUMS`. Không cần tạo token riêng: workflow dùng `GITHUB_TOKEN` do GitHub cấp, với quyền ghi chỉ ở bước phát hành. Nội dung hướng dẫn tải dùng nằm trong `.github/RELEASE_NOTES.md`.
+
+Mỗi phiên bản mới dùng một tag mới; push code lên `main` sẽ kiểm tra và tạo bản build thử, chưa tự công bố Release.
 
 ## Cấu trúc
 

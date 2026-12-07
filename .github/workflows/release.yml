@@ -1,0 +1,157 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            executable: novel
+          - platform: windows-x86_64
+            os: windows-2022
+            target: x86_64-pc-windows-msvc
+            executable: novel.exe
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Bundle the C runtime so users do not need a separate runtime installer.
+      RUSTFLAGS: -C target-feature=+crt-static
+      BUILD_TARGET: ${{ matrix.target }}
+      EXECUTABLE: ${{ matrix.executable }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Linux linker
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes musl-tools
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add "$BUILD_TARGET"
+
+      - name: Check release version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          metadata = json.loads(subprocess.check_output([
+              "cargo", "metadata", "--no-deps", "--format-version", "1", "--locked",
+          ]))
+          package = next(p for p in metadata["packages"] if p["name"] == "novel_cli")
+          expected = "v" + package["version"]
+          actual = os.environ["GITHUB_REF_NAME"]
+          if actual != expected:
+              raise SystemExit(f"Tag {actual} does not match Cargo.toml version {expected}")
+          PY
+
+      - name: Run tests
+        run: cargo test --locked --target "$BUILD_TARGET"
+
+      - name: Build release executable
+        run: cargo build --release --locked --target "$BUILD_TARGET"
+
+      - name: Check executable starts
+        run: |
+          "./target/$BUILD_TARGET/release/$EXECUTABLE" --version
+          "./target/$BUILD_TARGET/release/$EXECUTABLE" --help
+          "./target/$BUILD_TARGET/release/$EXECUTABLE" sites
+
+      - name: Package download
+        run: |
+          mkdir -p dist
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            cp "target/$BUILD_TARGET/release/$EXECUTABLE" dist/novel.exe
+          else
+            tar -czf dist/novel-linux-x86_64.tar.gz \
+              -C "target/$BUILD_TARGET/release" novel \
+              -C "$GITHUB_WORKSPACE" README.md
+          fi
+
+      - name: Upload build
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: novel-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out release instructions
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Download builds
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: novel-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: dist
+        run: sha256sum novel.exe novel-linux-x86_64.tar.gz > SHA256SUMS
+
+      - name: Publish downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          assets=(dist/novel.exe dist/novel-linux-x86_64.tar.gz dist/SHA256SUMS)
+          if gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft' > "$RUNNER_TEMP/release-is-draft"; then
+            if [[ "$(cat "$RUNNER_TEMP/release-is-draft")" != "true" ]]; then
+              echo "Release $GITHUB_REF_NAME is already published."
+              exit 0
+            fi
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+              --draft --verify-tag --title "novel $GITHUB_REF_NAME" \
+              --notes-file .github/RELEASE_NOTES.md --generate-notes
+          fi
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
