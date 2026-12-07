@@ -26,12 +26,18 @@ novel --domain https://... <lệnh>   # override domain site thủ công
 
 `<slug>` là phần cuối URL truyện, vd `tinh-cu-diep-kien-tinh` — dán cả URL cũng được.
 
-### Phím trong TUI
+### Phím & chuột trong TUI
 
-- **Trang chủ (browse)**: hiện sẵn danh sách truyện theo chuyên mục — `Tab`/`←→`/`l`/`h` đổi chuyên mục/thể loại/bộ lọc **được quét trực tiếp từ site** (không hardcode), `PgUp`/`PgDn`/`.`/`,` đổi trang (có tổng số trang), `↑↓`/`j`/`k` chọn truyện, **cuộn xuống / `↓` / `j` khi ở cuối danh sách tự append trang tiếp (scroll loading)**, `Enter` đọc, `/` hoặc `s` sang search
-- Màn search: gõ tên → `Enter`
-- Màn kết quả: `↑↓` chọn, `Enter`/`1-9` mở, `Esc` quay lại
-- Màn đọc: `↑↓` đổi chương, `j/k` cuộn, `PgUp/PgDn` trang, `1-9` nhảy chương, `r`/`Enter` tải lại, `Esc`/`b` quay lại, `q`/`Ctrl+C` thoát
+- **Trang chủ (browse)**:
+  - Thanh thể loại **cuộn ngang tự động** (có nút `◀`/`▶`, luôn giữ thể loại đang chọn trong màn hình), phân màu theo nhóm (`Danh sách`, `Thể loại`, `Top`, `Hoàn`)
+  - Tự động tải sẵn nhiều trang ban đầu để lấp đầy chiều cao màn hình + tải tiếp tự động khi cuộn gần cuối
+  - Phím: `Tab`/`←→`/`l`/`h` đổi thể loại, `g`/`c` mở **bảng chọn tất cả thể loại** (có lọc nhanh không dấu), `↑↓`/`j`/`k`/`PgUp`/`PgDn`/`Home`/`End` chọn truyện, `.`/`]` tải thêm trang, `,`/`[` trang trước, `r` tải lại, `Enter` đọc, `/` hoặc `s` tìm kiếm, `q`/`Esc` thoát
+  - **Chuột**: click trực tiếp vào tab thể loại / mũi tên `◀`/`▶` / cuộn bánh xe trên thanh tab, click `[☰ Thể loại]` / `[🔍 Tìm kiếm]` / `[◀ Trang trước]` / `[Tải thêm ▶]`, cuộn bánh xe danh sách truyện, click chọn truyện & click lần 2 (hoặc double-click) để mở đọc
+- **Màn tìm kiếm**: gõ hoặc dán tên truyện → `Enter` (hoặc click `[↵ Tìm kiếm]`), `Ctrl+U` xóa nhanh, `Esc` quay lại
+- **Màn kết quả**: `↑↓`/`j`/`k`/cuộn chuột chọn, `Enter`/click lần 2/`1-9` mở truyện, `/` tìm mới, `b` về trang chủ
+- **Màn đọc** (dùng chung cho cả `novel` và `novel tui <slug>`):
+  - Phím: `j`/`k`/`u`/`d`/cuộn chuột cuộn nội dung, `PgUp`/`PgDn`/`Space` lật trang, `g`/`G`/`Home`/`End` đầu/cuối chương, `↑↓`/`←→`/`p`/`n`/`[`/`]` đổi chương, `1-9` nhảy chương, `m`/`Tab` ẩn/hiện mục lục, `r`/`Enter` tải lại, `Esc`/`b` quay lại, `q`/`Ctrl+C` thoát
+  - **Chuột**: cuộn chuột bên trái để lướt mục lục & click chương bất kỳ để đọc ngay, cuộn chuột bên phải để đọc, click `[← Quay lại]` / `[☰ Mục lục]` / `[◀ Trước]` / `[Sau ▶]` / `[↻]` trên thanh công cụ
 
 ## Nguồn truyện
 
