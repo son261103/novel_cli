@@ -10,10 +10,20 @@ Mở [Releases mới nhất](https://github.com/son261103/novel_cli/releases/lat
 
 | Hệ điều hành | File tải về |
 | --- | --- |
-| Windows 10/11 x64 | `novel.exe` |
+| Windows 10/11 x64 (bộ cài, tự thêm PATH) | `novel-setup.exe` |
+| Windows 10/11 x64 (chạy trực tiếp) | `novel.exe` |
 | Linux x86_64 | `novel-linux-x86_64.tar.gz` |
 
-**Windows:** chỉ cần tải `novel.exe`, có thể nhấp đúp để mở giao diện đọc truyện. Hoặc mở PowerShell / Windows Terminal tại thư mục chứa file và chạy:
+**Windows — bộ cài:** tải và chạy `novel-setup.exe`. Chương trình cài cho tài khoản hiện tại vào `%LOCALAPPDATA%\Programs\novel`, tự thêm thư mục đó vào **PATH** và tạo shortcut trong Start Menu, không cần quyền quản trị. Đóng các cửa sổ terminal đang mở rồi mở lại PowerShell / Windows Terminal, gõ:
+
+```powershell
+novel
+novel --version
+```
+
+Có thể gỡ bằng **Settings → Apps → Novel**. Bộ gỡ chỉ xóa mục PATH do bộ cài thêm, giữ nguyên các mục PATH khác và thư mục dữ liệu truyện.
+
+**Windows — bản chạy trực tiếp:** tải `novel.exe`, có thể nhấp đúp để mở giao diện đọc truyện. Hoặc mở PowerShell / Windows Terminal tại thư mục chứa file và chạy (bản này không tự thêm PATH):
 
 ```powershell
 .\novel.exe
@@ -45,11 +55,28 @@ cargo install --path . --locked         # cài lệnh `novel` vào thư mục bi
 cargo run --release --locked -- <lệnh>
 ```
 
+## Cập nhật
+
+Từ **v0.1.1**, giao diện đọc truyện tự kiểm tra GitHub Releases ở nền và hiện thông báo nếu có bản ổn định mới. Kết quả được lưu tối đa 24 giờ giữa các lần kiểm tra; lỗi kết nối không làm gián đoạn giao diện. Để kiểm tra ngay hoặc cập nhật:
+
+```bash
+novel update --check   # chỉ kiểm tra, không thay chương trình
+novel update           # hỏi xác nhận rồi tải và cài bản mới nhất
+novel update --yes     # cập nhật không hỏi xác nhận
+```
+
+Nếu dùng bản Windows chạy trực tiếp chưa thêm PATH, dùng `.\novel.exe update` trong PowerShell tại thư mục chứa file.
+
+Lệnh cập nhật chọn đúng bản cho Windows/Linux x64, kiểm tra SHA-256 từ `SHA256SUMS`, giải nén nếu cần và kiểm tra phiên bản của executable mới trước khi thay file đang dùng. Sau khi cập nhật, mở lại chương trình. Thư mục chứa chương trình cần có quyền ghi; đóng các cửa sổ Novel khác trước khi cập nhật. Truyện tải về và cache domain nằm riêng trong thư mục dữ liệu nên được giữ nguyên.
+
+Cũng có thể cập nhật thủ công: đóng Novel rồi chạy bộ cài Windows mới để nâng cấp tại chỗ, hoặc chép executable mới đè vào vị trí cũ. **Người dùng v0.1.0 cần tải v0.1.1 bằng tay một lần**, sau đó dùng `novel update` cho các phiên bản tiếp theo. Hiện tính năng tự cập nhật hỗ trợ Windows/Linux x64; không tự hạ phiên bản hoặc cài bản thử nghiệm.
+
 ## Dùng
 
 ```bash
 novel                      # mở TUI tương tác: search → chọn truyện → đọc
 novel sites                # danh sách nguồn truyện
+novel update               # cập nhật chương trình từ GitHub Releases
 novel search "tên truyện"  # tìm truyện trên TẤT CẢ trang kết quả (--limit N nếu muốn giới hạn)
 novel info <slug>          # thông tin truyện
 novel chapters <slug>      # TẤT CẢ chương trên mọi trang phân trang
@@ -102,14 +129,14 @@ Workflow [Build and release](https://github.com/son261103/novel_cli/actions/work
 
 1. Cập nhật `version` trong `Cargo.toml`, chạy `cargo check` để cập nhật `Cargo.lock` nếu đổi phiên bản.
 2. Commit và push thay đổi lên `main`.
-3. Tạo tag khớp với phiên bản trong `Cargo.toml` rồi push tag. Ví dụ cho phiên bản `0.1.0`:
+3. Tạo tag khớp với phiên bản trong `Cargo.toml` rồi push tag. Ví dụ cho phiên bản `0.1.2`:
 
    ```bash
-   git tag -a v0.1.0 -m "Release v0.1.0"
-   git push origin v0.1.0
+   git tag -a v0.1.2 -m "Release v0.1.2"
+   git push origin v0.1.2
    ```
 
-Chỉ khi cả hai bản build và test thành công, workflow mới công bố Release với `novel.exe`, `novel-linux-x86_64.tar.gz` và `SHA256SUMS`. Không cần tạo token riêng: workflow dùng `GITHUB_TOKEN` do GitHub cấp, với quyền ghi chỉ ở bước phát hành. Nội dung hướng dẫn tải dùng nằm trong `.github/RELEASE_NOTES.md`.
+Chỉ khi cả hai bản build và test thành công, workflow mới công bố Release với `novel.exe`, `novel-setup.exe`, `novel-linux-x86_64.tar.gz` và `SHA256SUMS`. Windows còn kiểm tra cài đặt, gọi lệnh qua PATH, cài lại và gỡ cài đặt. Không cần tạo token riêng: workflow dùng `GITHUB_TOKEN` do GitHub cấp, với quyền ghi chỉ ở bước phát hành. Nội dung hướng dẫn tải dùng nằm trong `.github/RELEASE_NOTES.md`.
 
 Mỗi phiên bản mới dùng một tag mới; push code lên `main` sẽ kiểm tra và tạo bản build thử, chưa tự công bố Release.
 
@@ -118,6 +145,7 @@ Mỗi phiên bản mới dùng một tag mới; push code lên `main` sẽ kiể
 ```
 src/
 ├── main.rs          # CLI (clap) + lệnh con
+├── update.rs        # kiểm tra phiên bản, checksum và tự cập nhật
 ├── site.rs          # trait Site + registry
 ├── http.rs          # ureq agent (timeout), probe domain song song
 ├── sites/

@@ -103,6 +103,18 @@ jobs:
               -C "$GITHUB_WORKSPACE" README.md
           fi
 
+      - name: Build and test Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (& ".\target\$env:BUILD_TARGET\release\novel.exe" --version) -replace '^novel ', ''
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path $iscc)) { throw 'Inno Setup compiler is not installed on this runner' }
+          & $iscc "/DAppVersion=$version" 'packaging\windows\novel.iss'
+          if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
+          & .\packaging\windows\test-installer.ps1 -SetupFile 'dist\novel-setup.exe' -ExpectedVersion $version
+
       - name: Upload build
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -134,7 +146,7 @@ jobs:
 
       - name: Generate checksums
         working-directory: dist
-        run: sha256sum novel.exe novel-linux-x86_64.tar.gz > SHA256SUMS
+        run: sha256sum novel.exe novel-setup.exe novel-linux-x86_64.tar.gz > SHA256SUMS
 
       - name: Publish downloads
         env:
@@ -142,7 +154,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
-          assets=(dist/novel.exe dist/novel-linux-x86_64.tar.gz dist/SHA256SUMS)
+          assets=(dist/novel.exe dist/novel-setup.exe dist/novel-linux-x86_64.tar.gz dist/SHA256SUMS)
           if gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft' > "$RUNNER_TEMP/release-is-draft"; then
             if [[ "$(cat "$RUNNER_TEMP/release-is-draft")" != "true" ]]; then
               echo "Release $GITHUB_REF_NAME is already published."

@@ -69,6 +69,7 @@ const SEARCH_MAX_PAGES: usize = 8;
 // ===================== Async Messages =====================
 
 enum Msg {
+    UpdateAvailable(String),
     Listings {
         site_id: &'static str,
         listings: Vec<(String, String)>,
@@ -170,6 +171,7 @@ fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
 // ===================== State Types =====================
 
 struct App {
+    update_notice: Option<String>,
     screen: Screen,
     rx: Receiver<Msg>,
     tx: Sender<Msg>,
@@ -480,6 +482,7 @@ fn event_loop(
     let (tx, rx) = channel::<Msg>();
     let screen = build_initial(&tx);
     let mut app = App {
+        update_notice: None,
         screen,
         rx,
         tx,
@@ -489,6 +492,13 @@ fn event_loop(
         last_click: None,
         quit: false,
     };
+
+    let update_tx = app.tx.clone();
+    std::thread::spawn(move || {
+        if let Some(notice) = crate::update::background_notice() {
+            let _ = update_tx.send(Msg::UpdateAvailable(notice));
+        }
+    });
 
     while !app.quit {
         app.frame = app.frame.wrapping_add(1);
@@ -1636,6 +1646,7 @@ fn handle_mouse_scroll(app: &mut App, col: u16, row: u16, delta: isize) {
 
 fn handle_msg(app: &mut App, msg: Msg) {
     match msg {
+        Msg::UpdateAvailable(notice) => app.update_notice = Some(notice),
         Msg::Listings { site_id, listings } => {
             if let Screen::Home(home) = &mut app.screen {
                 if home.site_id == site_id {
@@ -2206,6 +2217,16 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         return;
     }
 
+    let area = if let Some(notice) = &app.update_notice {
+        let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
+        f.render_widget(
+            Paragraph::new(notice.as_str()).style(Style::default().fg(theme::GOLD)),
+            rows[0],
+        );
+        rows[1]
+    } else {
+        area
+    };
     let frame_idx = app.frame;
     match &mut app.screen {
         Screen::Home(home) => draw_home(f, area, home, frame_idx, &mut app.hits),
@@ -4567,6 +4588,36 @@ fn fold_vi(s: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn update_notice_is_visible_without_covering_search_controls() {
+        use ratatui::backend::TestBackend;
+        let (tx, rx) = channel();
+        let mut app = App {
+            update_notice: None,
+            screen: Screen::Search {
+                input: String::new(),
+                back: None,
+            },
+            rx,
+            tx,
+            frame: 0,
+            next_req_id: 1,
+            hits: LayoutHits::default(),
+            last_click: None,
+            quit: false,
+        };
+        handle_msg(
+            &mut app,
+            Msg::UpdateAvailable("Có v0.1.2 · Chạy: novel update".into()),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let rendered: String = terminal.backend().buffer().content().iter()
+            .map(|c| c.symbol()).collect();
+        assert!(rendered.contains("novel update"));
+        assert!(app.hits.search_submit_btn.unwrap().y > 0);
+    }
+
     fn sample_listings(n: usize) -> Vec<(String, String)> {
         (0..n)
             .map(|i| (format!("the-loai/cat-{i}"), format!("Thể Loại {i:02}")))
@@ -4666,6 +4717,7 @@ mod tests {
         let mut list_state = ListState::default();
         list_state.select(Some(0));
         let mut app = App {
+            update_notice: None,
             screen: Screen::Home(HomeState {
                 site_id: "truyenfull",
                 listings,
@@ -4736,6 +4788,7 @@ mod tests {
     fn autofill_triggers_when_page1_does_not_fill_viewport() {
         let (tx, rx) = channel();
         let mut app = App {
+            update_notice: None,
             screen: Screen::Home(HomeState {
                 site_id: "truyenfull",
                 listings: sample_listings(5),
@@ -4828,6 +4881,7 @@ mod tests {
         chapter_urls.insert(chapter_url_key(&ch1.url));
 
         let mut app = App {
+            update_notice: None,
             screen: Screen::Reader(ReaderState {
                 story_req_id: 7,
                 site,

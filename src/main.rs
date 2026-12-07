@@ -2,6 +2,7 @@ mod http;
 mod site;
 mod sites;
 mod tui;
+mod update;
 
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
@@ -69,6 +70,15 @@ enum Cmd {
     Tui { story: String },
     /// Liệt kê site hỗ trợ
     Sites,
+    /// Kiểm tra và cài phiên bản mới nhất từ GitHub Releases
+    Update {
+        /// Chỉ kiểm tra phiên bản, không tải hoặc thay chương trình
+        #[arg(long)]
+        check: bool,
+        /// Cập nhật không cần hỏi xác nhận
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -81,6 +91,7 @@ fn main() -> Result<()> {
         return tui::run_interactive();
     };
     match cmd {
+        Cmd::Update { check, yes } => update::run(check, yes)?,
         Cmd::Sites => {
             println!("{}", paint(C_LABEL, "Sites hỗ trợ:"));
             for s in site::registry() {
