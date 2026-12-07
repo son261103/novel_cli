@@ -15,10 +15,10 @@ cargo run --release -- <lệnh>
 ```bash
 novel                      # mở TUI tương tác: search → chọn truyện → đọc
 novel sites                # danh sách nguồn truyện
-novel search "tên truyện"  # tìm truyện
+novel search "tên truyện"  # tìm truyện trên TẤT CẢ trang kết quả (--limit N nếu muốn giới hạn)
 novel info <slug>          # thông tin truyện
-novel chapters <slug>      # danh sách chương
-novel read <slug> 5        # đọc chương 5 (hoặc `last`)
+novel chapters <slug>      # TẤT CẢ chương trên mọi trang phân trang
+novel read <slug> 5        # đọc chương 5 (hoặc `last`), giữ dòng xuống + đoạn văn như bản gốc
 novel download <slug>      # tải full truyện ra .txt
 novel tui <slug>           # TUI đọc truyện trực tiếp
 novel --domain https://... <lệnh>   # override domain site thủ công
@@ -28,7 +28,7 @@ novel --domain https://... <lệnh>   # override domain site thủ công
 
 ### Phím trong TUI
 
-- **Trang chủ (browse)**: hiện sẵn danh sách truyện theo chuyên mục — `Tab`/`←→`/`l`/`h` đổi chuyên mục (Mới, Hot, Full, Tiên Hiệp, Kiếm Hiệp, Ngôn Tình, Đam Mỹ, Teen), `PgUp`/`PgDn`/`.`/`,` đổi trang, `↑↓`/`j`/`k` chọn truyện, `Enter` đọc, `/` hoặc `s` sang search
+- **Trang chủ (browse)**: hiện sẵn danh sách truyện theo chuyên mục — `Tab`/`←→`/`l`/`h` đổi chuyên mục/thể loại/bộ lọc **được quét trực tiếp từ site** (không hardcode), `PgUp`/`PgDn`/`.`/`,` đổi trang (có tổng số trang), `↑↓`/`j`/`k` chọn truyện, **cuộn xuống / `↓` / `j` khi ở cuối danh sách tự append trang tiếp (scroll loading)**, `Enter` đọc, `/` hoặc `s` sang search
 - Màn search: gõ tên → `Enter`
 - Màn kết quả: `↑↓` chọn, `Enter`/`1-9` mở, `Esc` quay lại
 - Màn đọc: `↑↓` đổi chương, `j/k` cuộn, `PgUp/PgDn` trang, `1-9` nhảy chương, `r`/`Enter` tải lại, `Esc`/`b` quay lại, `q`/`Ctrl+C` thoát

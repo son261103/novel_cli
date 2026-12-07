@@ -6,9 +6,9 @@ mod tui;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
 use anstream::{eprint, eprintln, print, println};
 use anstyle::{AnsiColor, Color, Style};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use site::{Chapter, Site, Story};
@@ -45,8 +45,9 @@ enum Cmd {
     /// Tìm truyện
     Search {
         query: String,
-        #[arg(short, long, default_value_t = 10)]
-        limit: usize,
+        /// Giới hạn số truyện in ra; bỏ trống = hiện tất cả kết quả.
+        #[arg(short, long)]
+        limit: Option<usize>,
     },
     /// Xem thông tin truyện
     Info { story: String },
@@ -83,34 +84,48 @@ fn main() -> Result<()> {
         Cmd::Sites => {
             println!("{}", paint(C_LABEL, "Sites hỗ trợ:"));
             for s in site::registry() {
-                println!("  {}  {}", paint(C_CHAP, format!("{:<12}", s.id())), s.display_name());
+                println!(
+                    "  {}  {}",
+                    paint(C_CHAP, format!("{:<12}", s.id())),
+                    s.display_name()
+                );
             }
         }
         Cmd::Search { query, limit } => {
-            let results = run_search(&cli.site, &query)?;
+            let results = run_search_all(&cli.site, &query)?;
             if results.is_empty() {
                 println!("{} không tìm thấy truyện nào.", paint(C_DIM, "😶"));
                 return Ok(());
             }
-            println!("{} {}{}", paint(C_DIM, "Kết quả:"), paint(C_OK, results.len()), paint(C_DIM, " truyện"));
+            println!(
+                "{} {}{}",
+                paint(C_DIM, "Kết quả:"),
+                paint(C_OK, results.len()),
+                paint(C_DIM, " truyện")
+            );
+            let max = limit.unwrap_or(usize::MAX);
             let mut n = 0;
             for (s, r) in results {
-                if n >= limit {
+                if n >= max {
                     break;
                 }
                 n += 1;
                 let author = r.author.as_deref().unwrap_or("—");
                 let latest = r.latest_chapter.as_deref().unwrap_or("—");
                 println!(
-                    "  {} {:<40} {} {:<18} {}",
+                    "  {} {} {} {} {}",
                     paint(C_CHAP, format!("{:<12}", s.id())),
-                    truncate(&r.title, 40),
+                    r.title,
                     paint(C_DIM, "·"),
-                    truncate(author, 18),
+                    author,
                     paint(C_DIM, format!("mới: {latest}"))
                 );
             }
-            println!("{}", paint(C_DIM, "Dùng: novel info <slug> | novel tui <slug>"));
+            println!("{} {n}", paint(C_DIM, "Đã hiện:"));
+            println!(
+                "{}",
+                paint(C_DIM, "Dùng: novel info <slug> | novel tui <slug>")
+            );
         }
         Cmd::Info { story } => {
             let (s, st) = pick_story(&cli.site, &story)?;
@@ -119,9 +134,19 @@ fn main() -> Result<()> {
         Cmd::Chapters { story } => {
             let (s, st) = pick_story(&cli.site, &story)?;
             let chapters = s.chapters(&st)?;
-            println!("{} {} — {} chương", paint(C_TITLE, &st.title), paint(C_DIM, format!("({})", s.id())), chapters.len());
+            println!(
+                "{} {} — {} chương",
+                paint(C_TITLE, &st.title),
+                paint(C_DIM, format!("({})", s.id())),
+                chapters.len()
+            );
             for c in &chapters {
-                println!("  {} {:<4} {}", paint(C_DIM, "·"), paint(C_CHAP, format!("{:>3}.", c.index)), c.title);
+                println!(
+                    "  {} {:<4} {}",
+                    paint(C_DIM, "·"),
+                    paint(C_CHAP, format!("{:>3}.", c.index)),
+                    c.title
+                );
             }
         }
         Cmd::Read { story, chapter } => {
@@ -129,7 +154,12 @@ fn main() -> Result<()> {
             let chapters = s.chapters(&st)?;
             let ch = pick_chapter(&chapters, &chapter)?;
             let text = s.chapter_text(&ch)?;
-            println!("{}\n{} {}\n", paint(C_TITLE, &st.title), paint(C_CHAP, &ch.title), paint(C_DIM, format!("— {}", s.id())));
+            println!(
+                "{}\n{} {}\n",
+                paint(C_TITLE, &st.title),
+                paint(C_CHAP, &ch.title),
+                paint(C_DIM, format!("— {}", s.id()))
+            );
             print_wrapped(&text);
         }
         Cmd::Download { story, out } => {
@@ -148,7 +178,13 @@ fn main() -> Result<()> {
             let mut file = std::fs::File::create(&path)?;
             writeln!(file, "{}\n{}\n", st.title, st.url)?;
             for (i, ch) in chapters.iter().enumerate() {
-                eprint!("{} {:>3}/{} {} ... ", paint(C_DIM, "▸"), i + 1, chapters.len(), ch.title);
+                eprint!(
+                    "{} {:>3}/{} {} ... ",
+                    paint(C_DIM, "▸"),
+                    i + 1,
+                    chapters.len(),
+                    ch.title
+                );
                 io::stderr().flush()?;
                 match s.chapter_text(ch) {
                     Ok(t) => {
@@ -185,22 +221,46 @@ fn print_story_info(s: &dyn Site, st: &Story) {
     if let Some(status) = &st.status {
         println!("  {} {}", paint(C_LABEL, "tình trạng:"), status);
     }
+    if !st.genres.is_empty() {
+        println!("  {} {}", paint(C_LABEL, "thể loại:"), st.genres.join(", "));
+    }
+    if let Some(cover) = &st.cover {
+        println!("  {} {}", paint(C_LABEL, "ảnh bìa:"), cover);
+    }
     if let Some(d) = &st.description {
-        println!("  {} {}", paint(C_LABEL, "tóm tắt:"), truncate(d, 300));
+        println!("  {} {}", paint(C_LABEL, "tóm tắt:"), d);
     }
 }
 
 /// Search trên site chỉ định hoặc tất cả site, trả về (site, story).
-fn run_search(site_opt: &Option<String>, query: &str) -> Result<Vec<(Box<dyn Site>, Story)>> {
+fn run_search_all(site_opt: &Option<String>, query: &str) -> Result<Vec<(Box<dyn Site>, Story)>> {
+    run_search_impl(site_opt, query, true)
+}
+
+fn run_search_impl(
+    site_opt: &Option<String>,
+    query: &str,
+    all_pages: bool,
+) -> Result<Vec<(Box<dyn Site>, Story)>> {
     let mut out = Vec::new();
     if let Some(id) = site_opt {
         let s = site::find_site(id)?;
-        for st in s.search(query)? {
+        let stories = if all_pages {
+            s.search_all(query)?
+        } else {
+            s.search(query)?
+        };
+        for st in stories {
             out.push((s.clone_site(), st));
         }
     } else {
         for s in site::registry() {
-            match s.search(query) {
+            let result = if all_pages {
+                s.search_all(query)
+            } else {
+                s.search(query)
+            };
+            match result {
                 Ok(v) => {
                     for st in v {
                         out.push((s.clone_site(), st));
@@ -229,11 +289,11 @@ fn pick_story(site_opt: &Option<String>, input: &str) -> Result<(Box<dyn Site>, 
         }
         // không site nào resolve trực tiếp → coi input là từ khóa search
         if matches.is_empty() {
-            let results = run_search(site_opt, input)?;
+            let results = run_search_all(site_opt, input)?;
             if results.is_empty() {
                 anyhow::bail!("không tìm thấy truyện '{input}' trên site nào");
             }
-            matches = results.into_iter().take(10).collect();
+            matches = results;
         }
     }
 
@@ -254,10 +314,14 @@ fn pick_story(site_opt: &Option<String>, input: &str) -> Result<(Box<dyn Site>, 
             if !std::io::stdin().is_terminal() {
                 anyhow::bail!(
                     "nhiều truyện khớp '{}' — chạy trong terminal tương tác hoặc dùng `novel search \"{}\"` rồi `--site <id> <slug>`",
-                    input, input
+                    input,
+                    input
                 );
             }
-            print!("{} ", paint(C_LABEL, &format!("Chọn [1-{}]:", matches.len())));
+            print!(
+                "{} ",
+                paint(C_LABEL, &format!("Chọn [1-{}]:", matches.len()))
+            );
             io::stdout().flush()?;
             let mut line = String::new();
             io::stdin().read_line(&mut line)?;
@@ -267,7 +331,6 @@ fn pick_story(site_opt: &Option<String>, input: &str) -> Result<(Box<dyn Site>, 
         }
     }
 }
-
 
 fn pick_chapter(chapters: &[Chapter], arg: &str) -> Result<Chapter> {
     if arg.eq_ignore_ascii_case("last") || arg == "mới" || arg == "mới nhất" {
@@ -281,41 +344,36 @@ fn pick_chapter(chapters: &[Chapter], arg: &str) -> Result<Chapter> {
         .with_context(|| format!("không có chương {n} (truyện có {} chương)", chapters.len()))
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    let s = s.trim();
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>())
-    }
-}
-
-/// In text wrap theo width terminal, giữ đoạn văn.
+/// Wrap dài hơn bề rộng terminal nhưng GIỮ mọi dòng xuống dòng + dòng trống của bản gốc.
 fn print_wrapped(text: &str) {
     let width = crossterm::terminal::size()
         .map(|(w, _)| w as usize)
         .unwrap_or(100)
         .max(40);
-    for para in text.split("\n\n") {
-        let para = para.trim();
-        if para.is_empty() {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    for raw_line in normalized.split('\n') {
+        if raw_line.trim().is_empty() {
             println!();
             continue;
         }
         let mut line = String::new();
-        for word in para.split_whitespace() {
-            if line.len() + word.len() + 1 > width {
+        let mut line_len = 0usize;
+        for word in raw_line.split_whitespace() {
+            let word_len = word.chars().count();
+            if !line.is_empty() && line_len + word_len + 1 > width {
                 println!("{line}");
                 line.clear();
+                line_len = 0;
             }
             if !line.is_empty() {
                 line.push(' ');
+                line_len += 1;
             }
             line.push_str(word);
+            line_len += word_len;
         }
         if !line.is_empty() {
             println!("{line}");
         }
-        println!();
     }
 }
