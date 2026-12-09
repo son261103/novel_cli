@@ -2803,18 +2803,31 @@ fn draw_home_top_bar(
     );
 
     let cat_count = home.listings.len();
-    let btn_cat_text = if cat_count > 0 {
+    // Ưu tiên giữ nút lịch sử luôn hiện trên thanh công cụ. Terminal hẹp sẽ dùng
+    // nhãn rút gọn để nút vẫn nhìn thấy và bấm được.
+    let compact = area.width < 72;
+    let btn_cat_text = if compact {
+        " ☰ ".to_string()
+    } else if cat_count > 0 {
         format!(" ☰ Thể loại ({cat_count}) ")
     } else {
         " ☰ Thể loại ".to_string()
     };
-    let btn_search_text = " 🔍 Tìm kiếm ".to_string();
-    let btn_history_text = " 📚 Lịch sử ".to_string();
+    let btn_search_text = if compact {
+        " 🔍 ".to_string()
+    } else {
+        " 🔍 Tìm kiếm ".to_string()
+    };
+    let btn_history_text = if compact {
+        " 📚 ".to_string()
+    } else {
+        " 📚 Lịch sử ".to_string()
+    };
 
     let btn_cat_w = display_width(&btn_cat_text) as u16;
     let btn_search_w = display_width(&btn_search_text) as u16;
     let btn_history_w = display_width(&btn_history_text) as u16;
-    let right_total = btn_cat_w + 1 + btn_search_w + 1 + btn_history_w + 1;
+    let right_total = btn_cat_w + 1 + btn_history_w + 1 + btn_search_w + 1;
 
     // Phần bên trái: Brand + Site + Current Category badge
     let left_w = area.width.saturating_sub(right_total);
@@ -2881,10 +2894,10 @@ fn draw_home_top_bar(
     );
 
     // Phần nút bấm bên phải
-    if area.width > right_total + 12 {
-        let history_x = area.right().saturating_sub(btn_history_w);
-        let search_x = history_x.saturating_sub(btn_search_w + 1);
-        let cat_x = search_x.saturating_sub(btn_cat_w + 1);
+    if area.width > right_total + 8 {
+        let search_x = area.right().saturating_sub(btn_search_w);
+        let history_x = search_x.saturating_sub(btn_history_w + 1);
+        let cat_x = history_x.saturating_sub(btn_cat_w + 1);
 
         let cat_rect = Rect {
             x: cat_x,
@@ -5226,6 +5239,7 @@ mod tests {
         assert!(app.hits.tab_next_btn.is_some());
         assert!(app.hits.btn_categories.is_some());
         assert!(app.hits.btn_search.is_some());
+        assert!(app.hits.btn_history.is_some());
         assert!(app.hits.btn_next_page.is_some());
         assert!(app.hits.list_rows_area.height >= 20);
 
@@ -5319,6 +5333,51 @@ mod tests {
         } else {
             panic!("phải đang ở màn Home");
         }
+    }
+
+    #[test]
+    fn history_toolbar_button_is_visible_and_clickable() {
+        use ratatui::backend::TestBackend;
+
+        let (tx, rx) = channel();
+        let mut app = App {
+            update_notice: None,
+            screen: Screen::Home(HomeState {
+                site_id: "truyenfull",
+                listings: sample_listings(3),
+                listings_loading: false,
+                listing: 0,
+                tab_scroll: 0,
+                pin_active_tab: true,
+                page: 1,
+                total_pages: 1,
+                auto_fill_pages_loaded: 0,
+                auto_fill_target: 52,
+                items: vec![],
+                list_state: ListState::default(),
+                loading: false,
+                request_id: 0,
+                note: String::new(),
+                picker: None,
+            }),
+            rx,
+            tx,
+            frame: 0,
+            next_req_id: 1,
+            hits: LayoutHits::default(),
+            last_click: None,
+            quit: false,
+        };
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let history_button = app.hits.btn_history.expect("thiếu nút lịch sử");
+        let rendered: String = terminal.backend().buffer().content().iter()
+            .map(|c| c.symbol()).collect();
+        assert!(rendered.contains("Lịch sử"));
+
+        handle_mouse_click(&mut app, history_button.x + 1, history_button.y);
+        assert!(matches!(&app.screen, Screen::History { .. }));
     }
 
     #[test]
