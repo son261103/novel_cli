@@ -2,6 +2,8 @@ CLI đọc truyện chữ chạy trực tiếp trên máy, không cần cài Rus
 
 Từ **v0.1.1**: có bộ cài Windows tự thêm PATH, thông báo phiên bản mới trong giao diện và lệnh `novel update` trên Windows/Linux x64.
 
+Từ **v0.2.0**: thêm **lịch sử đã đọc** — lưu truyện và chương đang đọc vào SQLite, mở lại đúng chương bằng nút `[📚 Lịch sử]` trên thanh trên cùng, `[📚 Lịch sử (H)]` ngay dưới danh sách truyện hoặc phím `H`. Lưu ý: chương trình chỉ ghi lịch sử từ bản v0.2.0 trở đi; các truyện đã đọc bằng bản cũ chưa được lưu.
+
 ### Windows 10/11 x64
 
 **Khuyên dùng:** tải **novel-setup.exe** rồi chạy bộ cài. Chương trình cài cho tài khoản hiện tại, tự thêm PATH và tạo shortcut Start Menu. Đóng các terminal đang mở rồi mở lại, chạy:
