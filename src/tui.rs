@@ -19,6 +19,7 @@ use ratatui::widgets::{
     ScrollbarOrientation, ScrollbarState, Wrap,
 };
 
+use crate::history::HistoryEntry;
 use crate::site::{Chapter, Site, Story, find_site, registry};
 
 type SiteStory = (&'static str, Story);
@@ -119,6 +120,7 @@ struct LayoutHits {
     tab_rects: Vec<(Rect, usize)>,
     btn_categories: Option<Rect>,
     btn_search: Option<Rect>,
+    btn_history: Option<Rect>,
     btn_prev_page: Option<Rect>,
     btn_next_page: Option<Rect>,
     list_area: Rect,
@@ -139,6 +141,8 @@ struct LayoutHits {
     // Results
     results_back_btn: Option<Rect>,
     results_new_search_btn: Option<Rect>,
+    history_rows_area: Rect,
+    history_offset: usize,
     results_rows_area: Rect,
     results_offset: usize,
 
@@ -330,12 +334,25 @@ enum Screen {
         site: Box<dyn Site>,
         story: Story,
         back: Back,
+        resume_chapter: Option<usize>,
+    },
+    History {
+        entries: Vec<HistoryEntry>,
+        list_state: ListState,
+        note: String,
+        back: Option<Box<Back>>,
     },
     Reader(ReaderState),
 }
 
 enum Back {
     Home(Box<HomeState>),
+    History {
+        entries: Vec<HistoryEntry>,
+        list_state: ListState,
+        note: String,
+        back: Option<Box<Back>>,
+    },
     Results {
         query: String,
         items: Vec<SiteStory>,
@@ -353,6 +370,17 @@ impl Back {
                 home.picker = None;
                 Screen::Home(*home)
             }
+            Back::History {
+                entries,
+                list_state,
+                note,
+                back,
+            } => Screen::History {
+                entries,
+                list_state,
+                note,
+                back,
+            },
             Back::Results {
                 query,
                 items,
@@ -426,7 +454,7 @@ pub fn run(site: &dyn Site, story: &Story, chapters: &[Chapter]) -> Result<()> {
                 spawn_chapter(tx, site.clone_site(), second.clone(), 1, 1);
             }
         }
-        Screen::Reader(ReaderState {
+        let reader = ReaderState {
             story_req_id: 1,
             site,
             story,
@@ -447,7 +475,9 @@ pub fn run(site: &dyn Site, story: &Story, chapters: &[Chapter]) -> Result<()> {
             scroll: 0,
             wrapped_cache: None,
             back: None,
-        })
+        };
+        save_reader_history(&reader);
+        Screen::Reader(reader)
     })
 }
 
@@ -717,11 +747,22 @@ fn open_story_from_results(app: &mut App, index: usize) {
 }
 
 fn open_story(
-    site_id: &'static str,
+    site_id: &str,
     story: Story,
     back: Back,
     tx: &Sender<Msg>,
     request_id: u64,
+) -> Screen {
+    open_story_at(site_id, story, back, tx, request_id, None)
+}
+
+fn open_story_at(
+    site_id: &str,
+    story: Story,
+    back: Back,
+    tx: &Sender<Msg>,
+    request_id: u64,
+    resume_chapter: Option<usize>,
 ) -> Screen {
     let site = match find_site(site_id) {
         Ok(s) => s,
@@ -731,11 +772,18 @@ fn open_story(
     let site2 = site.clone_site();
     let story2 = story.clone();
     std::thread::spawn(move || {
-        // Chỉ tải trang 1 mục lục (1 request duy nhất) để mở màn đọc tức thì;
-        // các trang mục lục còn lại sẽ tự stream song song ở nền.
-        let result = site2
-            .chapters_first_page(&story2)
-            .map_err(|e| e.to_string());
+        // Truyện mới chỉ cần trang 1 mục lục để mở màn đọc tức thì.
+        // Khi tiếp tục từ lịch sử thì cần toàn bộ mục lục để nhảy đúng chương đã lưu.
+        let result = if resume_chapter.is_some() {
+            site2
+                .chapters(&story2)
+                .map(|chapters| (chapters, 1usize))
+                .map_err(|e| e.to_string())
+        } else {
+            site2
+                .chapters_first_page(&story2)
+                .map_err(|e| e.to_string())
+        };
         let _ = tx2.send(Msg::ChaptersFirst { request_id, result });
     });
     Screen::LoadingStory {
@@ -743,6 +791,99 @@ fn open_story(
         site,
         story,
         back,
+        resume_chapter,
+    }
+}
+
+fn resume_chapter_index(chapter_count: usize, resume_chapter: Option<usize>) -> usize {
+    resume_chapter
+        .filter(|number| *number >= 1 && *number <= chapter_count)
+        .unwrap_or(1)
+        - 1
+}
+
+fn save_reader_history(r: &ReaderState) {
+    if let Some(chapter) = r.chapters.get(r.sel) {
+        let _ = crate::history::save(
+            r.site.id(),
+            &r.story,
+            r.sel + 1,
+            &chapter.title,
+        );
+    }
+}
+
+fn open_history(app: &mut App) {
+    let cur = std::mem::replace(
+        &mut app.screen,
+        Screen::Search {
+            input: String::new(),
+            back: None,
+        },
+    );
+    let back = match cur {
+        Screen::Home(home) => Some(Box::new(Back::Home(Box::new(home)))),
+        _ => None,
+    };
+    let (entries, note) = match crate::history::list() {
+        Ok(entries) => (entries, String::new()),
+        Err(e) => (Vec::new(), format!("Lỗi đọc lịch sử: {e}")),
+    };
+    let mut list_state = ListState::default();
+    if !entries.is_empty() {
+        list_state.select(Some(0));
+    }
+    app.screen = Screen::History {
+        entries,
+        list_state,
+        note,
+        back,
+    };
+}
+
+fn open_history_entry(app: &mut App, index: usize) {
+    let req_id = app.next_id();
+    let cur = std::mem::replace(
+        &mut app.screen,
+        Screen::Search {
+            input: String::new(),
+            back: None,
+        },
+    );
+    if let Screen::History {
+        entries,
+        list_state,
+        note,
+        back,
+    } = cur
+    {
+        if let Some(entry) = entries.get(index) {
+            let site_id = entry.site_id.clone();
+            let story = entry.story.clone();
+            let chapter = entry.chapter_number;
+            app.screen = open_story_at(
+                &site_id,
+                story,
+                Back::History {
+                    entries,
+                    list_state,
+                    note,
+                    back,
+                },
+                &app.tx,
+                req_id,
+                Some(chapter),
+            );
+        } else {
+            app.screen = Screen::History {
+                entries,
+                list_state,
+                note,
+                back,
+            };
+        }
+    } else {
+        app.screen = cur;
     }
 }
 
@@ -773,6 +914,7 @@ fn reader_goto_chapter(app: &mut App, new_sel: usize) {
         r.toc_state.select(Some(new_sel));
         r.scroll = 0;
         r.invalidate_cache();
+        save_reader_history(r);
 
         if let Some(cached) = r.chapter_cache.get(&new_sel).cloned() {
             r.content = Some(cached);
@@ -874,6 +1016,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         Screen::Home(_) => handle_key_home(app, key),
         Screen::Search { .. } => handle_key_search(app, key),
         Screen::Results { .. } => handle_key_results(app, key),
+        Screen::History { .. } => handle_key_history(app, key),
         Screen::LoadingStory { .. } => {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
                 let cur = std::mem::replace(
@@ -989,6 +1132,9 @@ fn handle_key_home(app: &mut App, key: KeyEvent) {
             if nlist > 0 {
                 switch_home_listing(app, cur_listing);
             }
+        }
+        KeyCode::Char('H') => {
+            open_history(app);
         }
         KeyCode::Up | KeyCode::Char('k') => {
             if let Screen::Home(home) = &mut app.screen {
@@ -1240,6 +1386,72 @@ fn handle_key_results(app: &mut App, key: KeyEvent) {
     }
 }
 
+fn handle_key_history(app: &mut App, key: KeyEvent) {
+    let count = match &app.screen {
+        Screen::History { entries, .. } => entries.len(),
+        _ => return,
+    };
+    match key.code {
+        KeyCode::Char('q') => app.quit = true,
+        KeyCode::Esc | KeyCode::Char('b') => {
+            let cur = std::mem::replace(
+                &mut app.screen,
+                Screen::Search {
+                    input: String::new(),
+                    back: None,
+                },
+            );
+            if let Screen::History { back, .. } = cur {
+                app.screen = match back {
+                    Some(back) => back.into_screen(),
+                    None => Screen::Search {
+                        input: String::new(),
+                        back: None,
+                    },
+                };
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            if let Screen::History { list_state, .. } = &mut app.screen {
+                if count > 0 {
+                    let selected = list_state.selected().unwrap_or(0).saturating_sub(1);
+                    list_state.select(Some(selected));
+                }
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if let Screen::History { list_state, .. } = &mut app.screen {
+                if count > 0 {
+                    let selected = (list_state.selected().unwrap_or(0) + 1).min(count - 1);
+                    list_state.select(Some(selected));
+                }
+            }
+        }
+        KeyCode::Home => {
+            if let Screen::History { list_state, .. } = &mut app.screen {
+                if count > 0 {
+                    list_state.select(Some(0));
+                }
+            }
+        }
+        KeyCode::End => {
+            if let Screen::History { list_state, .. } = &mut app.screen {
+                if count > 0 {
+                    list_state.select(Some(count - 1));
+                }
+            }
+        }
+        KeyCode::Enter => {
+            let selected = match &app.screen {
+                Screen::History { list_state, .. } => list_state.selected().unwrap_or(0),
+                _ => return,
+            };
+            open_history_entry(app, selected);
+        }
+        _ => {}
+    }
+}
+
 fn handle_key_reader(app: &mut App, key: KeyEvent) {
     let (sel, nchaps) = match &app.screen {
         Screen::Reader(r) => (r.sel, r.chapters.len()),
@@ -1368,6 +1580,13 @@ fn handle_mouse_click(app: &mut App, col: u16, row: u16) {
                         h.picker = Some(CategoryPicker::new(h.listing));
                     }
                 }
+                return;
+            }
+            if hits
+                .btn_history
+                .is_some_and(|r| rect_contains(r, col, row))
+            {
+                open_history(app);
                 return;
             }
             if hits.btn_search.is_some_and(|r| rect_contains(r, col, row)) {
@@ -1503,6 +1722,28 @@ fn handle_mouse_click(app: &mut App, col: u16, row: u16) {
             }
         }
 
+        Screen::History { .. } => {
+            if rect_contains(hits.history_rows_area, col, row) {
+                let clicked_idx = hits.history_offset + (row - hits.history_rows_area.y) as usize;
+                let mut should_open = false;
+                if let Screen::History {
+                    entries, list_state, ..
+                } = &mut app.screen
+                {
+                    if clicked_idx < entries.len() {
+                        let was_selected = list_state.selected() == Some(clicked_idx);
+                        list_state.select(Some(clicked_idx));
+                        if was_selected || doubled {
+                            should_open = true;
+                        }
+                    }
+                }
+                if should_open {
+                    open_history_entry(app, clicked_idx);
+                }
+            }
+        }
+
         Screen::LoadingStory { .. } => {
             if hits
                 .loading_cancel_btn
@@ -1616,6 +1857,16 @@ fn handle_mouse_scroll(app: &mut App, col: u16, row: u16, delta: isize) {
             if !items.is_empty() {
                 let cur = list_state.selected().unwrap_or(0) as isize;
                 let next = (cur + delta * 3).clamp(0, (items.len() - 1) as isize) as usize;
+                list_state.select(Some(next));
+            }
+        }
+        Screen::History {
+            entries, list_state, ..
+        } => {
+            if !entries.is_empty() {
+                let current = list_state.selected().unwrap_or(0) as isize;
+                let max_index = (entries.len() - 1) as isize;
+                let next = (current + delta * 3).clamp(0, max_index) as usize;
                 list_state.select(Some(next));
             }
         }
@@ -1839,7 +2090,14 @@ fn handle_msg(app: &mut App, msg: Msg) {
                     back: None,
                 },
             );
-            if let Screen::LoadingStory { site, story, back, .. } = cur {
+            if let Screen::LoadingStory {
+                site,
+                story,
+                back,
+                resume_chapter,
+                ..
+            } = cur
+            {
                 match result {
                     Ok((chapters, total_pages)) => {
                         let story_req_id = app.next_id();
@@ -1848,26 +2106,39 @@ fn handle_msg(app: &mut App, msg: Msg) {
                         let chapter_urls: HashSet<String> =
                             chapters.iter().map(|c| chapter_url_key(&c.url)).collect();
                         let mut prefetching = HashSet::new();
+                        let selected = resume_chapter_index(chapters.len(), resume_chapter);
 
-                        if let Some(first) = chapters.first() {
-                            toc_state.select(Some(0));
-                            prefetching.insert(0);
+                        if !chapters.is_empty() {
+                            toc_state.select(Some(selected));
+                            prefetching.insert(selected);
                             spawn_chapter(
                                 &app.tx,
                                 site.clone_site(),
-                                first.clone(),
-                                0,
+                                chapters[selected].clone(),
+                                selected,
                                 story_req_id,
                             );
-                            if let Some(second) = chapters.get(1) {
-                                prefetching.insert(1);
+                            if let Some(second) = chapters.get(selected + 1) {
+                                prefetching.insert(selected + 1);
                                 spawn_chapter(
                                     &app.tx,
                                     site.clone_site(),
                                     second.clone(),
-                                    1,
+                                    selected + 1,
                                     story_req_id,
                                 );
+                            }
+                            if selected > 0 {
+                                if let Some(previous) = chapters.get(selected - 1) {
+                                    prefetching.insert(selected - 1);
+                                    spawn_chapter(
+                                        &app.tx,
+                                        site.clone_site(),
+                                        previous.clone(),
+                                        selected - 1,
+                                        story_req_id,
+                                    );
+                                }
                             }
                         }
 
@@ -1885,6 +2156,15 @@ fn handle_msg(app: &mut App, msg: Msg) {
                             );
                         }
 
+                        if let Some(chapter) = chapters.get(selected) {
+                            let _ = crate::history::save(
+                                site.id(),
+                                &story,
+                                selected + 1,
+                                &chapter.title,
+                            );
+                        }
+
                         app.screen = Screen::Reader(ReaderState {
                             story_req_id,
                             site,
@@ -1895,8 +2175,8 @@ fn handle_msg(app: &mut App, msg: Msg) {
                             chapters_loaded_pages: 1,
                             chapters_total_pages: total_pages,
                             cancel_chapters,
-                            sel: 0,
-                            toc_cursor: 0,
+                            sel: selected,
+                            toc_cursor: selected,
                             toc_state,
                             show_toc: true,
                             content: None,
@@ -2249,6 +2529,12 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
             frame_idx,
             &mut app.hits,
         ),
+        Screen::History {
+            entries,
+            list_state,
+            note,
+            ..
+        } => draw_history(f, area, entries, list_state, note, &mut app.hits),
         Screen::LoadingStory { story, site, .. } => {
             draw_loading_story(f, area, site.display_name(), story, frame_idx, &mut app.hits)
         }
@@ -2492,6 +2778,7 @@ fn draw_home(
         ("g", "Tất cả thể loại", theme::LAVENDER),
         ("↑↓/Cuộn", "Chọn", theme::GOLD),
         ("Click×2/Enter", "Đọc", theme::MINT),
+        ("H", "Lịch sử", theme::GOLD),
         ("/", "Tìm kiếm", theme::TEAL),
         ("q", "Thoát", theme::CORAL),
     ]);
@@ -2522,10 +2809,12 @@ fn draw_home_top_bar(
         " ☰ Thể loại ".to_string()
     };
     let btn_search_text = " 🔍 Tìm kiếm ".to_string();
+    let btn_history_text = " 📚 Lịch sử ".to_string();
 
     let btn_cat_w = display_width(&btn_cat_text) as u16;
     let btn_search_w = display_width(&btn_search_text) as u16;
-    let right_total = btn_cat_w + 1 + btn_search_w + 1;
+    let btn_history_w = display_width(&btn_history_text) as u16;
+    let right_total = btn_cat_w + 1 + btn_search_w + 1 + btn_history_w + 1;
 
     // Phần bên trái: Brand + Site + Current Category badge
     let left_w = area.width.saturating_sub(right_total);
@@ -2593,7 +2882,8 @@ fn draw_home_top_bar(
 
     // Phần nút bấm bên phải
     if area.width > right_total + 12 {
-        let search_x = area.right().saturating_sub(btn_search_w + 1);
+        let history_x = area.right().saturating_sub(btn_history_w);
+        let search_x = history_x.saturating_sub(btn_search_w + 1);
         let cat_x = search_x.saturating_sub(btn_cat_w + 1);
 
         let cat_rect = Rect {
@@ -2606,6 +2896,12 @@ fn draw_home_top_bar(
             x: search_x,
             y: area.y,
             width: btn_search_w,
+            height: 1,
+        };
+        let history_rect = Rect {
+            x: history_x,
+            y: area.y,
+            width: btn_history_w,
             height: 1,
         };
 
@@ -2629,9 +2925,20 @@ fn draw_home_top_bar(
             )),
             search_rect,
         );
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                btn_history_text,
+                Style::default()
+                    .bg(theme::BG_BTN)
+                    .fg(theme::GOLD)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            history_rect,
+        );
 
         hits.btn_categories = Some(cat_rect);
         hits.btn_search = Some(search_rect);
+        hits.btn_history = Some(history_rect);
     }
 }
 
@@ -3472,6 +3779,167 @@ fn draw_results(
             ("q", "Thoát", theme::CORAL),
         ])
     };
+    f.render_widget(Paragraph::new(footer), layout[2]);
+}
+
+fn draw_history(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    entries: &[HistoryEntry],
+    list_state: &mut ListState,
+    note: &str,
+    hits: &mut LayoutHits,
+) {
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(5),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    f.render_widget(
+        Paragraph::new("").style(Style::default().bg(theme::BG_HEADER)),
+        layout[0],
+    );
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                " 📚 Lịch sử đã đọc ",
+                Style::default()
+                    .fg(theme::CYAN)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  {} truyện", entries.len()),
+                Style::default().fg(theme::MINT),
+            ),
+        ]))
+        .style(Style::default().bg(theme::BG_HEADER)),
+        layout[0],
+    );
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme::BORDER_FOCUS))
+        .title(" Chọn truyện để tiếp tục đọc ");
+    let inner = block.inner(layout[1]);
+    f.render_widget(block, layout[1]);
+
+    if entries.is_empty() {
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!(
+                        "  {}",
+                        if note.is_empty() {
+                            "Chưa có truyện nào trong lịch sử đọc."
+                        } else {
+                            note
+                        }
+                    ),
+                    Style::default().fg(theme::CORAL),
+                )),
+            ]),
+            inner,
+        );
+    } else {
+        let has_header = inner.height >= 4;
+        let (header_area, rows_area) = if has_header {
+            (
+                Rect {
+                    height: 1,
+                    ..inner
+                },
+                Rect {
+                    y: inner.y + 1,
+                    height: inner.height.saturating_sub(1),
+                    ..inner
+                },
+            )
+        } else {
+            (Rect::default(), inner)
+        };
+
+        if has_header {
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(" Tên truyện ", Style::default().fg(theme::GOLD)),
+                    Span::styled(" Tác giả ", Style::default().fg(theme::TEAL)),
+                    Span::styled(
+                        " Đang đọc ",
+                        Style::default().fg(theme::LAVENDER),
+                    ),
+                ]))
+                .style(Style::default().bg(theme::BG_HEADER)),
+                header_area,
+            );
+        }
+
+        hits.history_rows_area = Rect {
+            width: rows_area.width.saturating_sub(1),
+            ..rows_area
+        };
+        let selected = list_state.selected().unwrap_or(0).min(entries.len() - 1);
+        list_state.select(Some(selected));
+
+        let rows: Vec<ListItem> = entries
+            .iter()
+            .map(|entry| {
+                let title_width = (rows_area.width as usize / 2).max(16);
+                let author_width = (rows_area.width as usize / 4).max(10);
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        pad_right(&entry.story.title, title_width),
+                        Style::default().fg(theme::TEXT_PRIMARY),
+                    ),
+                    Span::styled(" ", Style::default()),
+                    Span::styled(
+                        pad_right(entry.story.author.as_deref().unwrap_or("—"), author_width),
+                        Style::default().fg(theme::TEAL),
+                    ),
+                    Span::styled(
+                        format!(" Chương {}", entry.chapter_number),
+                        Style::default()
+                            .fg(theme::LAVENDER)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" · {}", entry.chapter_title),
+                        Style::default().fg(theme::TEXT_MUTED),
+                    ),
+                ]))
+            })
+            .collect();
+        let list = List::new(rows).highlight_style(
+            Style::default()
+                .bg(theme::BG_SELECTED)
+                .add_modifier(Modifier::BOLD),
+        );
+        f.render_stateful_widget(list, hits.history_rows_area, list_state);
+        hits.history_offset = list_state.offset();
+
+        let mut scrollbar = ScrollbarState::new(entries.len()).position(selected);
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .thumb_symbol("┃")
+                .track_symbol(Some("│"))
+                .thumb_style(Style::default().fg(theme::CYAN))
+                .track_style(Style::default().fg(theme::TEXT_DIM)),
+            rows_area,
+            &mut scrollbar,
+        );
+    }
+
+    let footer = keycap_line(&[
+        ("↑↓/Cuộn", "Chọn", theme::GOLD),
+        ("Enter/Click×2", "Tiếp tục đọc", theme::MINT),
+        ("Esc/b", "Quay lại", theme::ORANGE),
+        ("q", "Thoát", theme::CORAL),
+    ]);
     f.render_widget(Paragraph::new(footer), layout[2]);
 }
 
@@ -4850,6 +5318,148 @@ mod tests {
             assert_eq!(home.selected(), 0);
         } else {
             panic!("phải đang ở màn Home");
+        }
+    }
+
+    #[test]
+    fn resume_index_clamps_to_available_chapters() {
+        assert_eq!(resume_chapter_index(10, Some(8)), 7);
+        assert_eq!(resume_chapter_index(10, Some(1)), 0);
+        assert_eq!(resume_chapter_index(10, Some(11)), 0);
+        assert_eq!(resume_chapter_index(10, None), 0);
+        assert_eq!(resume_chapter_index(0, Some(3)), 0);
+    }
+
+    #[test]
+    fn history_screen_renders_entries_and_selection() {
+        use ratatui::backend::TestBackend;
+
+        let entries = vec![HistoryEntry {
+            site_id: "truyenfull".to_string(),
+            story: Story {
+                slug: "test-story".to_string(),
+                url: "https://example.com/test-story/".to_string(),
+                title: "Truyện Lịch Sử".to_string(),
+                cover: None,
+                author: Some("Tác Giả".to_string()),
+                description: None,
+                status: None,
+                genres: vec![],
+                latest_chapter: None,
+            },
+            chapter_number: 8,
+            chapter_title: "Chương 8: Tiếp tục".to_string(),
+        }];
+        let (tx, rx) = channel();
+        let mut list_state = ListState::default();
+        list_state.select(Some(0));
+        let mut app = App {
+            update_notice: None,
+            screen: Screen::History {
+                entries,
+                list_state,
+                note: String::new(),
+                back: None,
+            },
+            rx,
+            tx,
+            frame: 0,
+            next_req_id: 1,
+            hits: LayoutHits::default(),
+            last_click: None,
+            quit: false,
+        };
+
+        let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let rendered: String = terminal.backend().buffer().content().iter()
+            .map(|c| c.symbol()).collect();
+        assert!(rendered.contains("Lịch sử đã đọc"));
+        assert!(rendered.contains("Truyện Lịch Sử"));
+        assert!(rendered.contains("Chương 8"));
+        assert!(app.hits.history_rows_area.height > 0);
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        );
+        if let Screen::History { list_state, .. } = &app.screen {
+            assert_eq!(list_state.selected(), Some(0));
+        } else {
+            panic!("phải đang ở màn lịch sử");
+        }
+    }
+
+    #[test]
+    fn resume_message_selects_saved_chapter_in_reader() {
+        let site = find_site("truyenfull").unwrap();
+        let story = Story {
+            slug: "resume-story".to_string(),
+            url: "https://example.com/resume-story/".to_string(),
+            title: "Truyện Tiếp Tục".to_string(),
+            cover: None,
+            author: Some("Tác Giả".to_string()),
+            description: None,
+            status: None,
+            genres: vec![],
+            latest_chapter: None,
+        };
+        let chapters: Vec<Chapter> = (1..=12)
+            .map(|index| Chapter {
+                index,
+                title: format!("Chương {index}"),
+                url: format!("https://example.com/resume-story/chuong-{index}/"),
+            })
+            .collect();
+        let (tx, rx) = channel();
+        let mut app = App {
+            update_notice: None,
+            screen: Screen::LoadingStory {
+                request_id: 4,
+                site,
+                story,
+                back: Back::Home(Box::new(HomeState {
+                    site_id: "truyenfull",
+                    listings: vec![],
+                    listings_loading: false,
+                    listing: 0,
+                    tab_scroll: 0,
+                    pin_active_tab: true,
+                    page: 1,
+                    total_pages: 1,
+                    auto_fill_pages_loaded: 0,
+                    auto_fill_target: 52,
+                    items: vec![],
+                    list_state: ListState::default(),
+                    loading: false,
+                    request_id: 0,
+                    note: String::new(),
+                    picker: None,
+                })),
+                resume_chapter: Some(9),
+            },
+            rx,
+            tx,
+            frame: 0,
+            next_req_id: 5,
+            hits: LayoutHits::default(),
+            last_click: None,
+            quit: false,
+        };
+
+        handle_msg(
+            &mut app,
+            Msg::ChaptersFirst {
+                request_id: 4,
+                result: Ok((chapters, 1)),
+            },
+        );
+
+        if let Screen::Reader(reader) = &app.screen {
+            assert_eq!(reader.sel, 8);
+            assert_eq!(reader.toc_cursor, 8);
+        } else {
+            panic!("phải đang ở màn Reader");
         }
     }
 

@@ -1,4 +1,5 @@
 mod http;
+mod history;
 mod site;
 mod sites;
 mod tui;

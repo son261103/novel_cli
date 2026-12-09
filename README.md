@@ -93,8 +93,9 @@ novel --domain https://... <lệnh>   # override domain site thủ công
 - **Trang chủ (browse)**:
   - Thanh thể loại **cuộn ngang tự động** (có nút `◀`/`▶`, luôn giữ thể loại đang chọn trong màn hình), phân màu theo nhóm (`Danh sách`, `Thể loại`, `Top`, `Hoàn`)
   - Tự động tải sẵn nhiều trang ban đầu để lấp đầy chiều cao màn hình + tải tiếp tự động khi cuộn gần cuối
-  - Phím: `Tab`/`←→`/`l`/`h` đổi thể loại, `g`/`c` mở **bảng chọn tất cả thể loại** (có lọc nhanh không dấu), `↑↓`/`j`/`k`/`PgUp`/`PgDn`/`Home`/`End` chọn truyện, `.`/`]` tải thêm trang, `,`/`[` trang trước, `r` tải lại, `Enter` đọc, `/` hoặc `s` tìm kiếm, `q`/`Esc` thoát
-  - **Chuột**: click trực tiếp vào tab thể loại / mũi tên `◀`/`▶` / cuộn bánh xe trên thanh tab, click `[☰ Thể loại]` / `[🔍 Tìm kiếm]` / `[◀ Trang trước]` / `[Tải thêm ▶]`, cuộn bánh xe danh sách truyện, click chọn truyện & click lần 2 (hoặc double-click) để mở đọc
+  - Phím: `Tab`/`←→`/`l`/`h` đổi thể loại, `g`/`c` mở **bảng chọn tất cả thể loại** (có lọc nhanh không dấu), `↑↓`/`j`/`k`/`PgUp`/`PgDn`/`Home`/`End` chọn truyện, `.`/`]` tải thêm trang, `,`/`[` trang trước, `r` tải lại, `Enter` đọc, `H` mở **lịch sử đã đọc**, `/` hoặc `s` tìm kiếm, `q`/`Esc` thoát
+  - **Chuột**: click trực tiếp vào tab thể loại / mũi tên `◀`/`▶` / cuộn bánh xe trên thanh tab, click `[☰ Thể loại]` / `[🔍 Tìm kiếm]` / `[📚 Lịch sử]` / `[◀ Trang trước]` / `[Tải thêm ▶]`, cuộn bánh xe danh sách truyện, click chọn truyện & click lần 2 (hoặc double-click) để mở đọc
+- **Lịch sử đã đọc**: lưu bằng SQLite tại thư mục dữ liệu ứng dụng; hiển thị truyện đang đọc và chương đã đọc. `↑↓`/`j`/`k` chọn, `Enter` hoặc click lần 2 để tiếp tục đúng chương, `Esc`/`b` quay lại, `q` thoát.
 - **Màn tìm kiếm**: gõ hoặc dán tên truyện → `Enter` (hoặc click `[↵ Tìm kiếm]`), `Ctrl+U` xóa nhanh, `Esc` quay lại
 - **Màn kết quả**: `↑↓`/`j`/`k`/cuộn chuột chọn, `Enter`/click lần 2/`1-9` mở truyện, `/` tìm mới, `b` về trang chủ
 - **Màn đọc** (dùng chung cho cả `novel` và `novel tui <slug>`):
