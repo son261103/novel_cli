@@ -121,6 +121,9 @@ struct LayoutHits {
     btn_categories: Option<Rect>,
     btn_search: Option<Rect>,
     btn_history: Option<Rect>,
+    /// Nút lịch sử thứ hai, nằm trên thanh trạng thái ngay dưới danh sách
+    /// truyện để luôn nhìn thấy/bấm được kể cả khi thanh trên cùng bị hẹp.
+    btn_history_list: Option<Rect>,
     btn_prev_page: Option<Rect>,
     btn_next_page: Option<Rect>,
     list_area: Rect,
@@ -1585,6 +1588,9 @@ fn handle_mouse_click(app: &mut App, col: u16, row: u16) {
             if hits
                 .btn_history
                 .is_some_and(|r| rect_contains(r, col, row))
+                || hits
+                    .btn_history_list
+                    .is_some_and(|r| rect_contains(r, col, row))
             {
                 open_history(app);
                 return;
@@ -2195,6 +2201,9 @@ fn handle_msg(app: &mut App, msg: Msg) {
                                 h.note = format!("Lỗi tải chương: {e}");
                             }
                             Screen::Results { note, .. } => {
+                                *note = format!("Lỗi tải chương: {e}");
+                            }
+                            Screen::History { note, .. } => {
                                 *note = format!("Lỗi tải chương: {e}");
                             }
                             _ => {}
@@ -3118,13 +3127,31 @@ fn draw_home_status_bar(
     frame_idx: usize,
     hits: &mut LayoutHits,
 ) {
+    // Nút lịch sử nằm ngay dưới danh sách truyện (cạnh nút phân trang) để
+    // luôn dễ thấy và bấm được, ngoài nút trên thanh công cụ phía trên.
+    // Terminal hẹp thì rút nhãn thành "📚 LS" thay vì ẩn nút.
+    let hist_txt = if area.width < 72 {
+        " 📚 LS "
+    } else {
+        " 📚 Lịch sử (H) "
+    };
+    let hist_w = display_width(hist_txt) as u16;
     let prev_txt = " ◀ Trang trước ";
     let next_txt = " Tải thêm ▶ ";
     let prev_w = display_width(prev_txt) as u16;
     let next_w = display_width(next_txt) as u16;
-    let btns_total = prev_w + 1 + next_w + 1;
+    let btns_total = hist_w + 1 + prev_w + 1 + next_w + 1;
+    let show_paging = area.width > btns_total + 10;
+    let show_history = show_paging || area.width > hist_w + 10;
+    let shown_total = if show_paging {
+        btns_total
+    } else if show_history {
+        hist_w + 1
+    } else {
+        0
+    };
 
-    let left_w = area.width.saturating_sub(btns_total);
+    let left_w = area.width.saturating_sub(shown_total);
     let left_line = if home.loading {
         Line::from(vec![
             Span::styled(
@@ -3185,60 +3212,92 @@ fn draw_home_status_bar(
         },
     );
 
-    if area.width > btns_total + 10 {
-        let next_x = area.right().saturating_sub(next_w + 1);
-        let prev_x = next_x.saturating_sub(prev_w + 1);
+    // Ưu tiên nút lịch sử: khi không đủ chỗ cho cả 3 nút thì chỉ ẩn nút
+    // phân trang, giữ lại nút lịch sử để người dùng không "mất" lối vào.
+    if show_history {
+        let next_anchor = if show_paging {
+            area.right().saturating_sub(next_w + 1)
+        } else {
+            area.right().saturating_sub(hist_w + 1)
+        };
+        let prev_x = next_anchor.saturating_sub(prev_w + 1);
+        let hist_x = if show_paging {
+            prev_x.saturating_sub(hist_w + 1)
+        } else {
+            area.right().saturating_sub(hist_w + 1)
+        };
+        let next_x = next_anchor;
 
-        let can_prev = home.page > 1 && !home.loading;
-        let can_next = home.page < home.total_pages && !home.loading;
+        let can_prev = show_paging && home.page > 1 && !home.loading;
+        let can_next = show_paging && home.page < home.total_pages && !home.loading;
 
-        let prev_rect = Rect {
-            x: prev_x,
+        let hist_rect = Rect {
+            x: hist_x,
             y: area.y,
-            width: prev_w,
+            width: hist_w,
             height: 1,
         };
-        let next_rect = Rect {
-            x: next_x,
-            y: area.y,
-            width: next_w,
-            height: 1,
-        };
-
         f.render_widget(
             Paragraph::new(Span::styled(
-                prev_txt,
-                if can_prev {
-                    Style::default()
-                        .bg(theme::BG_BTN)
-                        .fg(theme::CYAN)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().bg(theme::BG_HEADER).fg(theme::TEXT_DIM)
-                },
+                hist_txt,
+                Style::default()
+                    .bg(theme::BG_BTN_ACCENT)
+                    .fg(theme::GOLD)
+                    .add_modifier(Modifier::BOLD),
             )),
-            prev_rect,
+            hist_rect,
         );
-        f.render_widget(
-            Paragraph::new(Span::styled(
-                next_txt,
-                if can_next {
-                    Style::default()
-                        .bg(theme::BG_BTN_OK)
-                        .fg(theme::TEXT_PRIMARY)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().bg(theme::BG_HEADER).fg(theme::TEXT_DIM)
-                },
-            )),
-            next_rect,
-        );
+        hits.btn_history_list = Some(hist_rect);
 
-        if can_prev {
-            hits.btn_prev_page = Some(prev_rect);
-        }
-        if can_next {
-            hits.btn_next_page = Some(next_rect);
+        if show_paging {
+            let prev_rect = Rect {
+                x: prev_x,
+                y: area.y,
+                width: prev_w,
+                height: 1,
+            };
+            let next_rect = Rect {
+                x: next_x,
+                y: area.y,
+                width: next_w,
+                height: 1,
+            };
+
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    prev_txt,
+                    if can_prev {
+                        Style::default()
+                            .bg(theme::BG_BTN)
+                            .fg(theme::CYAN)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().bg(theme::BG_HEADER).fg(theme::TEXT_DIM)
+                    },
+                )),
+                prev_rect,
+            );
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    next_txt,
+                    if can_next {
+                        Style::default()
+                            .bg(theme::BG_BTN_OK)
+                            .fg(theme::TEXT_PRIMARY)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().bg(theme::BG_HEADER).fg(theme::TEXT_DIM)
+                    },
+                )),
+                next_rect,
+            );
+
+            if can_prev {
+                hits.btn_prev_page = Some(prev_rect);
+            }
+            if can_next {
+                hits.btn_next_page = Some(next_rect);
+            }
         }
     }
 }
@@ -3860,21 +3919,41 @@ fn draw_history(
             inner,
         );
     } else {
-        let has_header = inner.height >= 4;
-        let (header_area, rows_area) = if has_header {
-            (
+        // Thông báo lỗi (vd mở truyện từ lịch sử thất bại) phải hiện cả khi
+        // danh sách không trống, dành 1 dòng trên cùng của khung cho note.
+        let note_h: u16 = if note.is_empty() { 0 } else { 1 };
+        if note_h == 1 {
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    format!(" ⚠ {note}"),
+                    Style::default().fg(theme::CORAL),
+                )),
                 Rect {
                     height: 1,
                     ..inner
                 },
+            );
+        }
+        let content = Rect {
+            y: inner.y + note_h,
+            height: inner.height.saturating_sub(note_h),
+            ..inner
+        };
+        let has_header = content.height >= 4;
+        let (header_area, rows_area) = if has_header {
+            (
                 Rect {
-                    y: inner.y + 1,
-                    height: inner.height.saturating_sub(1),
-                    ..inner
+                    height: 1,
+                    ..content
+                },
+                Rect {
+                    y: content.y + 1,
+                    height: content.height.saturating_sub(1),
+                    ..content
                 },
             )
         } else {
-            (Rect::default(), inner)
+            (Rect::default(), content)
         };
 
         if has_header {
@@ -5372,11 +5451,78 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let history_button = app.hits.btn_history.expect("thiếu nút lịch sử");
+        // Nút lịch sử thứ hai ngay dưới danh sách truyện (thanh trạng thái).
+        let history_list_button = app
+            .hits
+            .btn_history_list
+            .expect("thiếu nút lịch sử cạnh danh sách");
+        assert!(
+            history_list_button.y > history_button.y,
+            "nút lịch sử cạnh danh sách phải nằm dưới thanh trên cùng"
+        );
         let rendered: String = terminal.backend().buffer().content().iter()
             .map(|c| c.symbol()).collect();
         assert!(rendered.contains("Lịch sử"));
 
-        handle_mouse_click(&mut app, history_button.x + 1, history_button.y);
+        handle_mouse_click(
+            &mut app,
+            history_list_button.x + 1,
+            history_list_button.y,
+        );
+        assert!(matches!(&app.screen, Screen::History { .. }));
+    }
+
+    #[test]
+    fn history_button_stays_visible_next_to_list_on_narrow_terminal() {
+        use ratatui::backend::TestBackend;
+
+        let (tx, rx) = channel();
+        let mut app = App {
+            update_notice: None,
+            screen: Screen::Home(HomeState {
+                site_id: "truyenfull",
+                listings: sample_listings(3),
+                listings_loading: false,
+                listing: 0,
+                tab_scroll: 0,
+                pin_active_tab: true,
+                page: 1,
+                total_pages: 1,
+                auto_fill_pages_loaded: 0,
+                auto_fill_target: 52,
+                items: vec![],
+                list_state: ListState::default(),
+                loading: false,
+                request_id: 0,
+                note: String::new(),
+                picker: None,
+            }),
+            rx,
+            tx,
+            frame: 0,
+            next_req_id: 1,
+            hits: LayoutHits::default(),
+            last_click: None,
+            quit: false,
+        };
+
+        // Terminal hẹp 40 cột: không đủ chỗ cho nút phân trang, nhưng nút
+        // lịch sử cạnh danh sách vẫn phải hiện (nhãn rút gọn) và bấm được.
+        let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let history_list_button = app
+            .hits
+            .btn_history_list
+            .expect("nút lịch sử cạnh danh sách phải hiện cả khi terminal hẹp");
+        let rendered: String = terminal.backend().buffer().content().iter()
+            .map(|c| c.symbol()).collect();
+        assert!(rendered.contains("LS"), "nhãn rút gọn phải hiển thị");
+
+        handle_mouse_click(
+            &mut app,
+            history_list_button.x + 1,
+            history_list_button.y,
+        );
         assert!(matches!(&app.screen, Screen::History { .. }));
     }
 
@@ -5519,6 +5665,70 @@ mod tests {
             assert_eq!(reader.toc_cursor, 8);
         } else {
             panic!("phải đang ở màn Reader");
+        }
+    }
+
+    #[test]
+    fn failed_history_open_returns_with_visible_error_note() {
+        // Mở truyện từ lịch sử mà tải mục lục thất bại phải quay về màn
+        // Lịch sử kèm thông báo lỗi, không được im lặng như chưa bấm gì.
+        let entry = HistoryEntry {
+            site_id: "truyenfull".to_string(),
+            story: Story {
+                slug: "broken-story".to_string(),
+                url: "https://example.com/broken-story/".to_string(),
+                title: "Truyện Lỗi Tải".to_string(),
+                cover: None,
+                author: Some("Tác Giả".to_string()),
+                description: None,
+                status: None,
+                genres: vec![],
+                latest_chapter: None,
+            },
+            chapter_number: 9,
+            chapter_title: "Chương 9".to_string(),
+        };
+        let (tx, rx) = channel();
+        let mut app = App {
+            update_notice: None,
+            screen: Screen::LoadingStory {
+                request_id: 4,
+                site: find_site("truyenfull").unwrap(),
+                story: entry.story.clone(),
+                back: Back::History {
+                    entries: vec![entry],
+                    list_state: ListState::default(),
+                    note: String::new(),
+                    back: None,
+                },
+                resume_chapter: Some(9),
+            },
+            rx,
+            tx,
+            frame: 0,
+            next_req_id: 5,
+            hits: LayoutHits::default(),
+            last_click: None,
+            quit: false,
+        };
+
+        handle_msg(
+            &mut app,
+            Msg::ChaptersFirst {
+                request_id: 4,
+                result: Err("không tải được mục lục".to_string()),
+            },
+        );
+
+        match &app.screen {
+            Screen::History { note, entries, .. } => {
+                assert_eq!(entries.len(), 1);
+                assert!(
+                    note.contains("không tải được mục lục"),
+                    "phải hiện lỗi khi mở từ lịch sử thất bại, note: {note}"
+                );
+            }
+            _ => panic!("phải quay về màn History khi tải thất bại"),
         }
     }
 

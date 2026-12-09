@@ -16,7 +16,28 @@ pub struct HistoryEntry {
 }
 
 pub fn database_path() -> Option<PathBuf> {
-    dirs::data_dir().map(|dir| dir.join("novel_cli").join("history.sqlite"))
+    // Cho phép ép đường dẫn DB qua biến môi trường (chạy thử nghiệm /
+    // gỡ lỗi) mà không đụng vào DB lịch sử thật của người dùng.
+    if let Ok(path) = std::env::var("NOVEL_CLI_HISTORY_DB") {
+        let path = path.trim();
+        if !path.is_empty() {
+            return Some(PathBuf::from(path));
+        }
+    }
+    // Unit test đi qua đường mở truyện như người dùng thật
+    // (Msg::ChaptersFirst, chuyển chương…) nên cũng gọi save(). Khi test
+    // phải dùng file tạm theo tiến trình, TUYỆT ĐỐI không ghi vào DB thật.
+    #[cfg(test)]
+    let resolved = Some(
+        std::env::temp_dir().join(format!(
+            "novel_cli_test_history_{}.sqlite",
+            std::process::id()
+        )),
+    );
+    #[cfg(not(test))]
+    let resolved =
+        dirs::data_dir().map(|dir| dir.join("novel_cli").join("history.sqlite"));
+    resolved
 }
 
 pub fn list() -> Result<Vec<HistoryEntry>> {
@@ -171,6 +192,23 @@ mod tests {
         assert_eq!(entries[0].chapter_number, 12);
         assert_eq!(entries[0].chapter_title, "Chương 12");
         assert_eq!(entries[0].story.title, "Truyện a");
+    }
+
+    #[test]
+    fn database_path_in_tests_never_points_at_real_user_database() {
+        // Khi đã bị ép qua NOVEL_CLI_HISTORY_DB thì tôn trọng đường đó;
+        // mặc định trong lúc test phải là file tạm theo tiến trình.
+        if std::env::var_os("NOVEL_CLI_HISTORY_DB")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+        {
+            return;
+        }
+        let resolved = database_path().unwrap();
+        let name = resolved.file_name().unwrap().to_string_lossy();
+        assert!(
+            name.starts_with("novel_cli_test_history"),
+            "test không được ghi vào DB thật, được: {name}"
+        );
     }
 
     #[test]

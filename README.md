@@ -8,11 +8,11 @@ CLI đọc truyện chữ đa nguồn (Rust). Truyện tranh sẽ thêm sau.
 
 Mở [Releases mới nhất](https://github.com/son261103/novel_cli/releases/latest) và tải file trong mục **Assets** phù hợp với máy:
 
-| Hệ điều hành | File tải về |
-| --- | --- |
-| Windows 10/11 x64 (bộ cài, tự thêm PATH) | `novel-setup.exe` |
-| Windows 10/11 x64 (chạy trực tiếp) | `novel.exe` |
-| Linux x86_64 | `novel-linux-x86_64.tar.gz` |
+| Hệ điều hành                             | File tải về                 |
+| ---------------------------------------- | --------------------------- |
+| Windows 10/11 x64 (bộ cài, tự thêm PATH) | `novel-setup.exe`           |
+| Windows 10/11 x64 (chạy trực tiếp)       | `novel.exe`                 |
+| Linux x86_64                             | `novel-linux-x86_64.tar.gz` |
 
 **Windows — bộ cài:** tải và chạy `novel-setup.exe`. Chương trình cài cho tài khoản hiện tại vào `%LOCALAPPDATA%\Programs\novel`, tự thêm thư mục đó vào **PATH** và tạo shortcut trong Start Menu, không cần quyền quản trị. Đóng các cửa sổ terminal đang mở rồi mở lại PowerShell / Windows Terminal, gõ:
 
@@ -94,7 +94,7 @@ novel --domain https://... <lệnh>   # override domain site thủ công
   - Thanh thể loại **cuộn ngang tự động** (có nút `◀`/`▶`, luôn giữ thể loại đang chọn trong màn hình), phân màu theo nhóm (`Danh sách`, `Thể loại`, `Top`, `Hoàn`)
   - Tự động tải sẵn nhiều trang ban đầu để lấp đầy chiều cao màn hình + tải tiếp tự động khi cuộn gần cuối
   - Phím: `Tab`/`←→`/`l`/`h` đổi thể loại, `g`/`c` mở **bảng chọn tất cả thể loại** (có lọc nhanh không dấu), `↑↓`/`j`/`k`/`PgUp`/`PgDn`/`Home`/`End` chọn truyện, `.`/`]` tải thêm trang, `,`/`[` trang trước, `r` tải lại, `Enter` đọc, `H` mở **lịch sử đã đọc**, `/` hoặc `s` tìm kiếm, `q`/`Esc` thoát
-  - **Chuột**: click trực tiếp vào tab thể loại / mũi tên `◀`/`▶` / cuộn bánh xe trên thanh tab, click `[☰ Thể loại]` / `[🔍 Tìm kiếm]` / `[📚 Lịch sử]` / `[◀ Trang trước]` / `[Tải thêm ▶]`, cuộn bánh xe danh sách truyện, click chọn truyện & click lần 2 (hoặc double-click) để mở đọc
+  - **Chuột**: click trực tiếp vào tab thể loại / mũi tên `◀`/`▶` / cuộn bánh xe trên thanh tab, click `[☰ Thể loại]` / `[🔍 Tìm kiếm]` / `[📚 Lịch sử]` trên thanh trên cùng hoặc `[📚 Lịch sử (H)]` ngay dưới danh sách truyện (cạnh nút phân trang; terminal hẹp sẽ rút thành `[📚 LS]` nhưng vẫn hiện) / `[◀ Trang trước]` / `[Tải thêm ▶]`, cuộn bánh xe danh sách truyện, click chọn truyện & click lần 2 (hoặc double-click) để mở đọc
 - **Lịch sử đã đọc**: lưu bằng SQLite tại thư mục dữ liệu ứng dụng; hiển thị truyện đang đọc và chương đã đọc. `↑↓`/`j`/`k` chọn, `Enter` hoặc click lần 2 để tiếp tục đúng chương, `Esc`/`b` quay lại, `q` thoát.
 - **Màn tìm kiếm**: gõ hoặc dán tên truyện → `Enter` (hoặc click `[↵ Tìm kiếm]`), `Ctrl+U` xóa nhanh, `Esc` quay lại
 - **Màn kết quả**: `↑↓`/`j`/`k`/cuộn chuột chọn, `Enter`/click lần 2/`1-9` mở truyện, `/` tìm mới, `b` về trang chủ
