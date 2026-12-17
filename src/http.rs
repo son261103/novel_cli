@@ -20,6 +20,11 @@ fn agent() -> &'static ureq::Agent {
 }
 
 /// GET `url` và trả body dạng String.
+///
+/// Lưu ý: agent dùng chung tự lưu cookie (cookie jar của ureq) giữa các
+/// request — một lần thăm trang chủ sẽ mồi session cookie cho các trang sau.
+/// Một số site (vd TruyenQQ) trả body rỗng cho trang tìm kiếm nếu chưa có
+/// session cookie từ lần thăm trước.
 pub fn get(url: &str) -> Result<String> {
     let resp = agent()
         .get(url)
@@ -29,6 +34,66 @@ pub fn get(url: &str) -> Result<String> {
     let mut s = String::new();
     resp.into_body().as_reader().read_to_string(&mut s)?;
     Ok(s)
+}
+
+/// GET `url` kèm header Cookie thủ công (nếu có); trả về `(body, cookie_header)`
+/// trong đó cookie_header là mọi cookie từ các header Set-Cookie gộp lại
+/// (cookie trùng tên giữ giá trị cuối cùng, đúng semantics của cookie jar).
+/// Cần cho các site mà cookie jar tích hợp của ureq không gửi lại session
+/// cookie (vd trang tìm kiếm của TruyenQQ trả body rỗng nếu thiếu cookie).
+pub fn get_with_cookies(url: &str, cookie: Option<&str>) -> Result<(String, String)> {
+    let mut req = agent()
+        .get(url)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.8");
+    if let Some(c) = cookie.filter(|c| !c.is_empty()) {
+        req = req.header("Cookie", c);
+    }
+    let resp = req.call()?;
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for v in resp.headers().get_all("set-cookie").iter() {
+        let Ok(s) = v.to_str() else { continue };
+        let first = s.split(';').next().unwrap_or("").trim();
+        let Some((name, value)) = first.split_once('=') else {
+            continue;
+        };
+        let name = name.trim().to_string();
+        let value = value.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        match pairs.iter_mut().find(|(n, _)| *n == name) {
+            Some(slot) => slot.1 = value,
+            None => pairs.push((name, value)),
+        }
+    }
+    // Cookie bị server xóa (`name=deleted`) thì bỏ hẳn khỏi header gửi đi.
+    let joined = pairs
+        .into_iter()
+        .filter(|(_, v)| v != "deleted")
+        .map(|(n, v)| format!("{n}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut s = String::new();
+    resp.into_body().as_reader().read_to_string(&mut s)?;
+    Ok((s, joined))
+}
+
+/// GET `url` dạng bytes — dùng tải ảnh truyện tranh (thường bắt buộc `Referer`
+/// là trang chương, nếu không CDN trả 403).
+pub fn get_bytes_with_referer(url: &str, referer: Option<&str>) -> Result<Vec<u8>> {
+    let mut req = agent()
+        .get(url)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.8")
+        .header("Accept", "image/avif,image/webp,image/png,image/jpeg,*/*");
+    if let Some(r) = referer.filter(|r| !r.is_empty()) {
+        req = req.header("Referer", r);
+    }
+    let resp = req.call()?;
+    let mut buf = Vec::new();
+    resp.into_body().as_reader().read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 /// Domain "sống" = trả 200 VÀ body chứa marker của đúng site đó.

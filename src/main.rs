@@ -13,7 +13,7 @@ use anstyle::{AnsiColor, Color, Style};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
-use site::{Chapter, Site, Story};
+use site::{Chapter, Site, Story, StoryKind};
 
 const C_TITLE: Style = Style::new()
     .bold()
@@ -27,7 +27,7 @@ const C_ERR: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Red)));
 const C_CHAP: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Magenta)));
 
 #[derive(Parser)]
-#[command(name = "novel", version, about = "📖 CLI đọc truyện chữ đa nguồn")]
+#[command(name = "novel", version, about = "📖 CLI đọc truyện chữ & truyện tranh đa nguồn")]
 struct Cli {
     /// site id (xem `novel sites`). Bỏ trống = tìm trên tất cả site.
     #[arg(long, global = true)]
@@ -85,7 +85,11 @@ enum Cmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Some(d) = &cli.domain {
-        sites::truyenfull::set_base_override(d);
+        if d.contains("truyenqq") {
+            sites::truyenqq::set_base_override(d);
+        } else {
+            sites::truyenfull::set_base_override(d);
+        }
     }
     let Some(cmd) = cli.cmd else {
         // `novel` không tham số → TUI tương tác luôn
@@ -97,9 +101,10 @@ fn main() -> Result<()> {
             println!("{}", paint(C_LABEL, "Sites hỗ trợ:"));
             for s in site::registry() {
                 println!(
-                    "  {}  {}",
+                    "  {}  {} {}",
                     paint(C_CHAP, format!("{:<12}", s.id())),
-                    s.display_name()
+                    s.display_name(),
+                    paint(C_DIM, format!("[{}]", s.kind().label()))
                 );
             }
         }
@@ -165,6 +170,24 @@ fn main() -> Result<()> {
             let (s, st) = pick_story(&cli.site, &story)?;
             let chapters = s.chapters(&st)?;
             let ch = pick_chapter(&chapters, &chapter)?;
+            if s.kind() == StoryKind::Comic {
+                // Truyện tranh: CLI thường chỉ liệt kê URL ảnh; đọc ảnh dùng TUI.
+                let images = s.chapter_images(&ch)?;
+                println!(
+                    "{}\n{} {}\n",
+                    paint(C_TITLE, &st.title),
+                    paint(C_CHAP, &ch.title),
+                    paint(C_DIM, format!("— {} (tranh)", s.id()))
+                );
+                for (i, u) in images.iter().enumerate() {
+                    println!("  {:>3}. {}", i + 1, u);
+                }
+                println!(
+                    "\n{}",
+                    paint(C_DIM, format!("Đọc bằng ảnh trong TUI: novel tui {}", st.slug))
+                );
+                return Ok(());
+            }
             let text = s.chapter_text(&ch)?;
             println!(
                 "{}\n{} {}\n",
@@ -176,6 +199,12 @@ fn main() -> Result<()> {
         }
         Cmd::Download { story, out } => {
             let (s, st) = pick_story(&cli.site, &story)?;
+            if s.kind() == StoryKind::Comic {
+                anyhow::bail!(
+                    "truyện tranh không tải dạng .txt — đọc bằng ảnh trong TUI: novel tui {}",
+                    st.slug
+                );
+            }
             let chapters = s.chapters(&st)?;
             let path = out.unwrap_or_else(|| {
                 dirs::data_dir()
@@ -240,7 +269,13 @@ fn print_story_info(s: &dyn Site, st: &Story) {
         println!("  {} {}", paint(C_LABEL, "ảnh bìa:"), cover);
     }
     if let Some(d) = &st.description {
-        println!("  {} {}", paint(C_LABEL, "tóm tắt:"), d);
+        // Mô tả của site tranh chứa đoạn SEO rất dài — cắt bớt khi in ra terminal.
+        let short: String = if d.chars().count() > 600 {
+            format!("{}…", d.chars().take(600).collect::<String>())
+        } else {
+            d.clone()
+        };
+        println!("  {} {}", paint(C_LABEL, "tóm tắt:"), short);
     }
 }
 

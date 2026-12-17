@@ -23,11 +23,37 @@ pub struct Chapter {
     pub url: String,
 }
 
+/// Loại truyện của một nguồn: chữ (đọc text) hay tranh (đọc ảnh trong TUI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoryKind {
+    Novel,
+    Comic,
+}
+
+impl StoryKind {
+    pub fn other(self) -> Self {
+        match self {
+            StoryKind::Novel => StoryKind::Comic,
+            StoryKind::Comic => StoryKind::Novel,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            StoryKind::Novel => "Truyện chữ",
+            StoryKind::Comic => "Truyện tranh",
+        }
+    }
+}
+
 /// Một nguồn truyện. Mỗi site tự xử lý domain fallback + parse HTML.
 pub trait Site: Send + Sync {
     /// id ngắn dùng trong config/cache, vd "truyenfull"
     fn id(&self) -> &'static str;
     fn display_name(&self) -> &'static str;
+    /// Loại truyện của nguồn này. Mặc định là truyện chữ.
+    fn kind(&self) -> StoryKind {
+        StoryKind::Novel
+    }
 
     /// Danh sách domain dự phòng, thử theo thứ tự.
     fn domains(&self) -> &'static [&'static str];
@@ -76,13 +102,37 @@ pub trait Site: Send + Sync {
         self.search(query)
     }
     /// Trả về text thuần của chương (đã bóc HTML, giữ xuống dòng).
-    fn chapter_text(&self, chapter: &Chapter) -> Result<String>;
+    /// Site truyện tranh không có text — TUI/CLI dùng `chapter_images` thay thế.
+    fn chapter_text(&self, _chapter: &Chapter) -> Result<String> {
+        anyhow::bail!("site này không hỗ trợ đọc text (truyện tranh dùng chapter_images)")
+    }
+    /// URL các ảnh của một chương truyện tranh, theo thứ tự đọc.
+    fn chapter_images(&self, _chapter: &Chapter) -> Result<Vec<String>> {
+        anyhow::bail!("site này không phải truyện tranh")
+    }
+    /// Tải bytes của một ảnh trong chương (mặc định gửi Referer = trang chương,
+    /// điều kiện bắt buộc với nhiều CDN ảnh).
+    fn image_bytes(&self, chapter: &Chapter, image_url: &str) -> Result<Vec<u8>> {
+        crate::http::get_bytes_with_referer(image_url, Some(&chapter.url))
+    }
 }
 
 /// Registry các site hỗ trợ. Thêm site mới = thêm 1 impl + 1 dòng ở đây.
 pub fn registry() -> Vec<Box<dyn Site>> {
-    vec![Box::new(crate::sites::truyenfull::TruyenFull::new())]
+    vec![
+        Box::new(crate::sites::truyenfull::TruyenFull::new()),
+        Box::new(crate::sites::truyenqq::TruyenQQ::new()),
+    ]
 }
+
+/// Site đầu tiên thuộc một loại truyện (vd để mở trang chủ ở mode đó).
+pub fn first_site_of_kind(kind: StoryKind) -> Option<&'static str> {
+    registry()
+        .into_iter()
+        .find(|s| s.kind() == kind)
+        .map(|s| s.id())
+}
+
 
 /// Tìm site theo id hoặc đoán từ input (slug/url).
 pub fn find_site(id: &str) -> Result<Box<dyn Site>> {

@@ -4,6 +4,8 @@ Từ **v0.1.1**: có bộ cài Windows tự thêm PATH, thông báo phiên bản
 
 Từ **v0.2.0**: thêm **lịch sử đã đọc** — lưu truyện và chương đang đọc vào SQLite, mở lại đúng chương bằng nút `[📚 Lịch sử]` trên thanh trên cùng, `[📚 Lịch sử (H)]` ngay dưới danh sách truyện hoặc phím `H`. Lưu ý: chương trình chỉ ghi lịch sử từ bản v0.2.0 trở đi; các truyện đã đọc bằng bản cũ chưa được lưu.
 
+Từ **v0.3.0**: thêm **mode Truyện tranh** từ TruyenQQ (hơn 20.000 bộ manga/manhwa/manhua) — bấm nút `[📖 Chữ ⇄]` / `[🖼️ Tranh ⇄]` trên thanh trên cùng hoặc nhấn phím `v` ở trang chủ để chuyển mode. Ảnh được render ngay trong giao diện bằng khối màu (nét vẽ và chữ trong ảnh rõ nhất khi phóng to terminal). Truyện tranh vẫn lưu vào lịch sử đã đọc như truyện chữ.
+
 ### Windows 10/11 x64
 
 **Khuyên dùng:** tải **novel-setup.exe** rồi chạy bộ cài. Chương trình cài cho tài khoản hiện tại, tự thêm PATH và tạo shortcut Start Menu. Đóng các terminal đang mở rồi mở lại, chạy:

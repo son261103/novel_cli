@@ -20,7 +20,10 @@ use ratatui::widgets::{
 };
 
 use crate::history::HistoryEntry;
-use crate::site::{Chapter, Site, Story, find_site, registry};
+use crate::site::{Chapter, Site, Story, StoryKind, find_site, first_site_of_kind, registry};
+
+mod comic_graphics;
+use comic_graphics::{ComicGraphics, ImagePlacement};
 
 type SiteStory = (&'static str, Story);
 
@@ -107,7 +110,85 @@ enum Msg {
         index: usize,
         result: std::result::Result<String, String>,
     },
+    /// Danh sách URL ảnh của một chương truyện tranh vừa tải xong.
+    ComicImages {
+        request_id: u64,
+        result: std::result::Result<Vec<String>, String>,
+    },
+    /// Một trang ảnh truyện tranh đã được tải và chuẩn bị để hiển thị.
+    ComicPage {
+        request_id: u64,
+        page: usize,
+        result: std::result::Result<ComicImage, String>,
+    },
 }
+
+struct ComicImage {
+    w: u32,
+    h: u32,
+    /// Ảnh mẫu RGB8 cho terminal hiển thị bằng ô màu.
+    rgb: Vec<u8>,
+    png: Option<Arc<[u8]>>,
+}
+
+#[derive(Clone)]
+enum ComicPageState {
+    Pending,
+    Ready(Arc<ComicImage>),
+    Failed(String),
+}
+
+impl Default for ComicPageState {
+    fn default() -> Self {
+        ComicPageState::Pending
+    }
+}
+
+/// Trạng thái đọc tranh của chương hiện tại (chỉ dùng khi site là truyện tranh).
+#[derive(Default)]
+struct ComicState {
+    request_id: u64,
+    loading_urls: bool,
+    urls: Vec<String>,
+    pages: Vec<ComicPageState>,
+    loading_pages: HashSet<usize>,
+    inflight: usize,
+    error: Option<String>,
+    browser_error: Option<String>,
+    /// Mức zoom hiển thị ảnh: 1 = vừa bề rộng màn hình, 2–4 = phóng to (lướt ngang bằng h/l).
+    zoom: u32,
+    /// Độ lệch ngang hiện tại khi zoom (tính theo điểm ảnh hiển thị ảo).
+    x_off: usize,
+}
+
+impl ComicState {
+    fn reset(&mut self) {
+        static NEXT_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        // Giữ mức zoom qua các chương; chỉ đặt lại ảnh + vị trí lướt ngang.
+        let zoom = self.zoom;
+        *self = ComicState {
+            request_id: NEXT_REQUEST.fetch_add(1, Ordering::Relaxed),
+            loading_urls: true,
+            zoom,
+            ..ComicState::default()
+        };
+    }
+
+    fn zoom_eff(&self) -> u32 {
+        if self.zoom == 0 {
+            1
+        } else {
+            self.zoom
+        }
+    }
+}
+
+/// Số trang ảnh tải song song tối đa trong một chương.
+const COMIC_MAX_INFLIGHT: usize = 4;
+/// Chiều rộng ảnh mẫu lưu trong bộ nhớ khi dùng ô màu.
+const COMIC_IMAGE_WIDTH: u32 = 720;
+/// Mức zoom tranh tối đa.
+const COMIC_MAX_ZOOM: u32 = 4;
 
 // ===================== Layout Hitboxes =====================
 
@@ -121,6 +202,8 @@ struct LayoutHits {
     btn_categories: Option<Rect>,
     btn_search: Option<Rect>,
     btn_history: Option<Rect>,
+    /// Nút chuyển mode Truyện chữ ⇄ Truyện tranh trên top bar trang chủ.
+    btn_mode: Option<Rect>,
     /// Nút lịch sử thứ hai, nằm trên thanh trạng thái ngay dưới danh sách
     /// truyện để luôn nhìn thấy/bấm được kể cả khi thanh trên cùng bị hẹp.
     btn_history_list: Option<Rect>,
@@ -164,6 +247,7 @@ struct LayoutHits {
     reader_body_area: Rect,
     reader_body_height: usize,
     reader_max_scroll: u16,
+    comic_placements: Vec<ImagePlacement>,
 }
 
 fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
@@ -178,6 +262,7 @@ fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
 // ===================== State Types =====================
 
 struct App {
+    comic_graphics: ComicGraphics,
     update_notice: Option<String>,
     screen: Screen,
     rx: Receiver<Msg>,
@@ -249,6 +334,8 @@ impl CategoryPicker {
 
 struct HomeState {
     site_id: &'static str,
+    /// Mode hiện tại của trang chủ: truyện chữ hay truyện tranh.
+    kind: StoryKind,
     listings: Vec<(String, String)>,
     listings_loading: bool,
     listing: usize,
@@ -300,12 +387,18 @@ struct ReaderState {
     prefetching: HashSet<usize>,
     scroll: u16,
     wrapped_cache: Option<(usize, Vec<Line<'static>>)>,
+    /// Chỉ có ý nghĩa khi site là truyện tranh; truyện chữ bỏ trống.
+    comic: ComicState,
     back: Option<Back>,
 }
 
 impl ReaderState {
     fn invalidate_cache(&mut self) {
         self.wrapped_cache = None;
+    }
+
+    fn is_comic(&self) -> bool {
+        self.site.kind() == StoryKind::Comic
     }
 }
 
@@ -405,14 +498,71 @@ impl Back {
 
 // ===================== Public Entrypoints =====================
 
+/// File ghi nhớ mode lần cuối (chữ/tranh) để lần mở app sau quay lại đúng
+/// mode trước khi tắt. Nằm cạnh cache domain trong thư mục dữ liệu.
+fn last_mode_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("NOVEL_CLI_LAST_MODE_FILE") {
+        let p = p.trim();
+        if !p.is_empty() {
+            return std::path::PathBuf::from(p);
+        }
+    }
+    #[cfg(test)]
+    {
+        // Test không được đụng vào dữ liệu thật của người dùng.
+        std::env::temp_dir().join(format!(
+            "novel_cli_test_last_mode_{}.txt",
+            std::process::id()
+        ))
+    }
+    #[cfg(not(test))]
+    {
+        dirs::data_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("novel_cli")
+            .join("last_mode.txt")
+    }
+}
+
+fn load_last_kind_from(path: &std::path::Path) -> StoryKind {
+    match std::fs::read_to_string(path) {
+        Ok(s) if s.trim() == "comic" => StoryKind::Comic,
+        _ => StoryKind::Novel,
+    }
+}
+
+fn load_last_kind() -> StoryKind {
+    load_last_kind_from(&last_mode_path())
+}
+
+fn save_last_kind_to(path: &std::path::Path, kind: StoryKind) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(
+        path,
+        match kind {
+            StoryKind::Comic => "comic",
+            StoryKind::Novel => "novel",
+        },
+    );
+}
+
+fn save_last_kind(kind: StoryKind) {
+    save_last_kind_to(&last_mode_path(), kind);
+}
+
 /// `novel` không tham số → TUI tương tác: browse → chọn truyện → đọc.
+/// Mở lại đúng mode (chữ/tranh) được dùng lần cuối trước khi tắt app.
 pub fn run_interactive() -> Result<()> {
     run_tui(|tx| {
-        let first_site = registry().into_iter().next().map(|s| s.id());
-        if let Some(site_id) = first_site {
+        let kind = load_last_kind();
+        let site_id = first_site_of_kind(kind).or_else(|| first_site_of_kind(StoryKind::Novel));
+        if let Some(site_id) = site_id {
             spawn_listings(tx, site_id);
             Screen::Home(HomeState {
                 site_id,
+                kind: find_site(site_id).map(|s| s.kind()).unwrap_or(kind),
                 listings: vec![],
                 listings_loading: true,
                 listing: 0,
@@ -440,21 +590,29 @@ pub fn run_interactive() -> Result<()> {
 
 /// `novel tui <slug>` → nhảy thẳng vào màn hình đọc với đầy đủ giao diện & chuột.
 pub fn run(site: &dyn Site, story: &Story, chapters: &[Chapter]) -> Result<()> {
+    save_last_kind(site.kind());
     let site = site.clone_site();
     let story = story.clone();
     let chapters = chapters.to_vec();
     run_tui(move |tx| {
         let mut toc_state = ListState::default();
-        let content_loading = !chapters.is_empty();
+        let is_comic = site.kind() == StoryKind::Comic;
+        let content_loading = !chapters.is_empty() && !is_comic;
         let chapter_urls: HashSet<String> =
             chapters.iter().map(|c| chapter_url_key(&c.url)).collect();
         let mut prefetching = HashSet::new();
+        let mut comic_state = ComicState::default();
         if let Some(first) = chapters.first() {
             toc_state.select(Some(0));
-            spawn_chapter(tx, site.clone_site(), first.clone(), 0, 1);
-            if let Some(second) = chapters.get(1) {
-                prefetching.insert(1);
-                spawn_chapter(tx, site.clone_site(), second.clone(), 1, 1);
+            if is_comic {
+                comic_state.reset();
+                spawn_comic_images(tx, site.clone_site(), first.clone(), comic_state.request_id);
+            } else {
+                spawn_chapter(tx, site.clone_site(), first.clone(), 0, 1);
+                if let Some(second) = chapters.get(1) {
+                    prefetching.insert(1);
+                    spawn_chapter(tx, site.clone_site(), second.clone(), 1, 1);
+                }
             }
         }
         let reader = ReaderState {
@@ -477,6 +635,7 @@ pub fn run(site: &dyn Site, story: &Story, chapters: &[Chapter]) -> Result<()> {
             prefetching,
             scroll: 0,
             wrapped_cache: None,
+            comic: comic_state,
             back: None,
         };
         save_reader_history(&reader);
@@ -486,13 +645,14 @@ pub fn run(site: &dyn Site, story: &Story, chapters: &[Chapter]) -> Result<()> {
 
 fn run_tui(build_initial: impl FnOnce(&Sender<Msg>) -> Screen) -> Result<()> {
     let mut terminal = ratatui::init();
+    let mut comic_graphics = ComicGraphics::detect();
     let _ = crossterm::execute!(
         io::stdout(),
         event::EnableMouseCapture,
         event::EnableBracketedPaste
     );
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        event_loop(&mut terminal, build_initial)
+        event_loop(&mut terminal, &mut comic_graphics, build_initial)
     }));
     let _ = crossterm::execute!(
         io::stdout(),
@@ -510,11 +670,13 @@ fn run_tui(build_initial: impl FnOnce(&Sender<Msg>) -> Screen) -> Result<()> {
 
 fn event_loop(
     terminal: &mut Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>,
+    comic_graphics: &mut ComicGraphics,
     build_initial: impl FnOnce(&Sender<Msg>) -> Screen,
 ) -> Result<()> {
     let (tx, rx) = channel::<Msg>();
     let screen = build_initial(&tx);
     let mut app = App {
+        comic_graphics: *comic_graphics,
         update_notice: None,
         screen,
         rx,
@@ -533,9 +695,11 @@ fn event_loop(
         }
     });
 
+    let mut image_display = comic_graphics::ImageDisplay::default();
     while !app.quit {
         app.frame = app.frame.wrapping_add(1);
         terminal.draw(|f| draw(f, &mut app))?;
+        image_display.draw(io::stdout().lock(), &app.hits.comic_placements)?;
 
         while let Ok(msg) = app.rx.try_recv() {
             handle_msg(&mut app, msg);
@@ -569,6 +733,8 @@ fn event_loop(
                 handle_mouse(&mut app, mouse);
             }
             Event::Resize(_, _) => {
+                image_display.invalidate();
+                app.comic_graphics.update_cell_size();
                 if let Screen::Home(home) = &mut app.screen {
                     home.pin_active_tab = true;
                 }
@@ -576,10 +742,48 @@ fn event_loop(
             _ => {}
         }
     }
+    image_display.draw(io::stdout().lock(), &[])?;
     Ok(())
 }
 
 // ===================== Navigation Helpers =====================
+
+/// Chuyển mode trang chủ Truyện chữ ⇄ Truyện tranh: mở Home mới trên site
+/// đầu tiên của mode đích và tải lại danh mục của nó.
+fn switch_home_mode(app: &mut App) {
+    let (cur_kind, cur_site) = match &app.screen {
+        Screen::Home(h) => (h.kind, h.site_id),
+        _ => return,
+    };
+    let target = cur_kind.other();
+    let Some(site_id) = first_site_of_kind(target) else {
+        return;
+    };
+    if site_id == cur_site {
+        return;
+    }
+    save_last_kind(target);
+    spawn_listings(&app.tx, site_id);
+    app.screen = Screen::Home(HomeState {
+        site_id,
+        kind: target,
+        listings: vec![],
+        listings_loading: true,
+        listing: 0,
+        tab_scroll: 0,
+        pin_active_tab: true,
+        page: 1,
+        total_pages: 1,
+        auto_fill_pages_loaded: 0,
+        auto_fill_target: 56,
+        items: vec![],
+        list_state: ListState::default(),
+        loading: true,
+        request_id: 0,
+        note: String::new(),
+        picker: None,
+    });
+}
 
 fn switch_home_listing(app: &mut App, new_listing: usize) {
     let target_items = app.desired_initial_items();
@@ -771,6 +975,8 @@ fn open_story_at(
         Ok(s) => s,
         Err(_) => return back.into_screen(),
     };
+    // Mở truyện thuộc mode nào thì lần mở app sau cũng quay lại mode đó.
+    save_last_kind(site.kind());
     let tx2 = tx.clone();
     let site2 = site.clone_site();
     let story2 = story.clone();
@@ -890,7 +1096,53 @@ fn open_history_entry(app: &mut App, index: usize) {
     }
 }
 
+/// Tải danh sách ảnh của chương truyện tranh hiện tại.
+fn comic_load_current(tx: &Sender<Msg>, r: &mut ReaderState) {
+    if let Some(ch) = r.chapters.get(r.sel).cloned() {
+        spawn_comic_images(tx, r.site.clone_site(), ch, r.comic.request_id);
+    }
+}
+
+/// Bắt đầu tải các trang ảnh còn thiếu, tối đa `COMIC_MAX_INFLIGHT` trang cùng lúc.
+fn comic_pump(tx: &Sender<Msg>, r: &mut ReaderState, native_images: bool) {
+    if !r.is_comic() {
+        return;
+    }
+    let Some(chapter) = r.chapters.get(r.sel).cloned() else {
+        return;
+    };
+    while r.comic.inflight < COMIC_MAX_INFLIGHT {
+        let next = r
+            .comic
+            .pages
+            .iter()
+            .enumerate()
+            .find(|(i, s)| {
+                matches!(s, ComicPageState::Pending) && !r.comic.loading_pages.contains(i)
+            })
+            .map(|(i, _)| i);
+        let Some(page) = next else { break };
+        let Some(url) = r.comic.urls.get(page).cloned() else {
+            break;
+        };
+        r.comic.loading_pages.insert(page);
+        r.comic.inflight += 1;
+        spawn_comic_page(
+            tx,
+            r.site.clone_site(),
+            chapter.clone(),
+            url,
+            page,
+            r.comic.request_id,
+            native_images,
+        );
+    }
+}
+
 fn reader_prefetch_next(tx: &Sender<Msg>, r: &mut ReaderState) {
+    if r.is_comic() {
+        return;
+    }
     let next = r.sel + 1;
     if next < r.chapters.len()
         && !r.chapter_cache.contains_key(&next)
@@ -919,6 +1171,14 @@ fn reader_goto_chapter(app: &mut App, new_sel: usize) {
         r.invalidate_cache();
         save_reader_history(r);
 
+        if r.is_comic() {
+            r.comic.reset();
+            r.content = None;
+            r.content_loading = false;
+            comic_load_current(&tx, r);
+            return;
+        }
+
         if let Some(cached) = r.chapter_cache.get(&new_sel).cloned() {
             r.content = Some(cached);
             r.content_loading = false;
@@ -942,6 +1202,15 @@ fn reader_reload_chapter(app: &mut App) {
     let tx = app.tx.clone();
     if let Screen::Reader(r) = &mut app.screen {
         if r.sel >= r.chapters.len() {
+            return;
+        }
+        if r.is_comic() {
+            r.comic.reset();
+            r.content = None;
+            r.content_loading = false;
+            r.scroll = 0;
+            r.invalidate_cache();
+            comic_load_current(&tx, r);
             return;
         }
         let sel = r.sel;
@@ -1138,6 +1407,9 @@ fn handle_key_home(app: &mut App, key: KeyEvent) {
         }
         KeyCode::Char('H') => {
             open_history(app);
+        }
+        KeyCode::Char('v') => {
+            switch_home_mode(app);
         }
         KeyCode::Up | KeyCode::Char('k') => {
             if let Screen::Home(home) = &mut app.screen {
@@ -1456,10 +1728,11 @@ fn handle_key_history(app: &mut App, key: KeyEvent) {
 }
 
 fn handle_key_reader(app: &mut App, key: KeyEvent) {
-    let (sel, nchaps) = match &app.screen {
-        Screen::Reader(r) => (r.sel, r.chapters.len()),
+    let (sel, nchaps, is_comic) = match &app.screen {
+        Screen::Reader(r) => (r.sel, r.chapters.len(), r.is_comic()),
         _ => return,
     };
+    let scroll_step: u16 = if is_comic { 8 } else { 3 };
     let page_step = app.hits.reader_body_height.max(10).saturating_sub(2) as u16;
     let max_scroll = app.hits.reader_max_scroll;
 
@@ -1478,12 +1751,12 @@ fn handle_key_reader(app: &mut App, key: KeyEvent) {
         }
         KeyCode::Char('k') | KeyCode::Char('u') => {
             if let Screen::Reader(r) = &mut app.screen {
-                r.scroll = r.scroll.saturating_sub(3);
+                r.scroll = r.scroll.saturating_sub(scroll_step);
             }
         }
         KeyCode::Char('j') | KeyCode::Char('d') => {
             if let Screen::Reader(r) = &mut app.screen {
-                r.scroll = r.scroll.saturating_add(3).min(max_scroll);
+                r.scroll = r.scroll.saturating_add(scroll_step).min(max_scroll);
             }
         }
         KeyCode::PageUp => {
@@ -1515,6 +1788,31 @@ fn handle_key_reader(app: &mut App, key: KeyEvent) {
         KeyCode::Char('r') | KeyCode::Enter => {
             if nchaps > 0 {
                 reader_reload_chapter(app);
+            }
+        }
+        KeyCode::Char('+') | KeyCode::Char('=') if is_comic => {
+            if let Screen::Reader(r) = &mut app.screen {
+                r.comic.zoom = (r.comic.zoom_eff() + 1).min(COMIC_MAX_ZOOM);
+            }
+        }
+        KeyCode::Char('-') if is_comic => {
+            if let Screen::Reader(r) = &mut app.screen {
+                r.comic.zoom = r.comic.zoom_eff().saturating_sub(1).max(1);
+                if r.comic.zoom == 1 {
+                    r.comic.x_off = 0;
+                }
+            }
+        }
+        KeyCode::Char('h') if is_comic => {
+            let step = (app.hits.reader_body_area.width as usize / 4).max(8);
+            if let Screen::Reader(r) = &mut app.screen {
+                r.comic.x_off = r.comic.x_off.saturating_sub(step);
+            }
+        }
+        KeyCode::Char('l') if is_comic => {
+            let step = (app.hits.reader_body_area.width as usize / 4).max(8);
+            if let Screen::Reader(r) = &mut app.screen {
+                r.comic.x_off += step;
             }
         }
         KeyCode::Char(c) if c.is_ascii_digit() => {
@@ -1593,6 +1891,10 @@ fn handle_mouse_click(app: &mut App, col: u16, row: u16) {
                     .is_some_and(|r| rect_contains(r, col, row))
             {
                 open_history(app);
+                return;
+            }
+            if hits.btn_mode.is_some_and(|r| rect_contains(r, col, row)) {
+                switch_home_mode(app);
                 return;
             }
             if hits.btn_search.is_some_and(|r| rect_contains(r, col, row)) {
@@ -1886,8 +2188,8 @@ fn handle_mouse_scroll(app: &mut App, col: u16, row: u16, delta: isize) {
                     r.toc_state.select(Some(next));
                 }
             } else {
-                // Cuộn nội dung chương mượt mà
-                let step = 3u16;
+                // Cuộn nội dung chương mượt mà (tranh cuộn nhanh hơn text)
+                let step = if r.is_comic() { 8 } else { 3 };
                 if delta > 0 {
                     r.scroll = r.scroll.saturating_add(step).min(hits.reader_max_scroll);
                 } else {
@@ -2108,42 +2410,54 @@ fn handle_msg(app: &mut App, msg: Msg) {
                     Ok((chapters, total_pages)) => {
                         let story_req_id = app.next_id();
                         let mut toc_state = ListState::default();
-                        let content_loading = !chapters.is_empty();
+                        let is_comic = site.kind() == StoryKind::Comic;
+                        let content_loading = !chapters.is_empty() && !is_comic;
                         let chapter_urls: HashSet<String> =
                             chapters.iter().map(|c| chapter_url_key(&c.url)).collect();
                         let mut prefetching = HashSet::new();
+                        let mut comic_state = ComicState::default();
                         let selected = resume_chapter_index(chapters.len(), resume_chapter);
 
                         if !chapters.is_empty() {
                             toc_state.select(Some(selected));
-                            prefetching.insert(selected);
-                            spawn_chapter(
-                                &app.tx,
-                                site.clone_site(),
-                                chapters[selected].clone(),
-                                selected,
-                                story_req_id,
-                            );
-                            if let Some(second) = chapters.get(selected + 1) {
-                                prefetching.insert(selected + 1);
+                            if is_comic {
+                                comic_state.reset();
+                                spawn_comic_images(
+                                    &app.tx,
+                                    site.clone_site(),
+                                    chapters[selected].clone(),
+                                    comic_state.request_id,
+                                );
+                            } else {
+                                prefetching.insert(selected);
                                 spawn_chapter(
                                     &app.tx,
                                     site.clone_site(),
-                                    second.clone(),
-                                    selected + 1,
+                                    chapters[selected].clone(),
+                                    selected,
                                     story_req_id,
                                 );
-                            }
-                            if selected > 0 {
-                                if let Some(previous) = chapters.get(selected - 1) {
-                                    prefetching.insert(selected - 1);
+                                if let Some(second) = chapters.get(selected + 1) {
+                                    prefetching.insert(selected + 1);
                                     spawn_chapter(
                                         &app.tx,
                                         site.clone_site(),
-                                        previous.clone(),
-                                        selected - 1,
+                                        second.clone(),
+                                        selected + 1,
                                         story_req_id,
                                     );
+                                }
+                                if selected > 0 {
+                                    if let Some(previous) = chapters.get(selected - 1) {
+                                        prefetching.insert(selected - 1);
+                                        spawn_chapter(
+                                            &app.tx,
+                                            site.clone_site(),
+                                            previous.clone(),
+                                            selected - 1,
+                                            story_req_id,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2191,6 +2505,7 @@ fn handle_msg(app: &mut App, msg: Msg) {
                             prefetching,
                             scroll: 0,
                             wrapped_cache: None,
+                            comic: comic_state,
                             back: Some(back),
                         });
                     }
@@ -2273,6 +2588,51 @@ fn handle_msg(app: &mut App, msg: Msg) {
                             }
                         }
                     }
+                }
+            }
+        }
+
+        Msg::ComicImages { request_id, result } => {
+            let tx = app.tx.clone();
+            if let Screen::Reader(r) = &mut app.screen {
+                if r.comic.request_id == request_id {
+                    r.comic.loading_urls = false;
+                    match result {
+                        Ok(urls) => {
+                            r.comic.error = None;
+                            r.comic.urls = urls;
+                            r.comic.pages = (0..r.comic.urls.len())
+                                .map(|_| ComicPageState::Pending)
+                                .collect();
+                            r.comic.loading_pages.clear();
+                            r.comic.inflight = 0;
+                            comic_pump(&tx, r, app.comic_graphics.enabled);
+                        }
+                        Err(e) => {
+                            r.comic.error = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        Msg::ComicPage {
+            request_id,
+            page,
+            result,
+        } => {
+            let tx = app.tx.clone();
+            if let Screen::Reader(r) = &mut app.screen {
+                if r.comic.request_id == request_id {
+                    r.comic.loading_pages.remove(&page);
+                    r.comic.inflight = r.comic.inflight.saturating_sub(1);
+                    if let Some(slot) = r.comic.pages.get_mut(page) {
+                        *slot = match result {
+                            Ok(img) => ComicPageState::Ready(Arc::new(img)),
+                            Err(e) => ComicPageState::Failed(e),
+                        };
+                    }
+                    comic_pump(&tx, r, app.comic_graphics.enabled);
                 }
             }
         }
@@ -2488,6 +2848,67 @@ fn spawn_chapter(
     });
 }
 
+fn spawn_comic_images(
+    tx: &Sender<Msg>,
+    site: Box<dyn Site>,
+    chapter: Chapter,
+    request_id: u64,
+) {
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let result = site.chapter_images(&chapter).map_err(|e| e.to_string());
+        let _ = tx.send(Msg::ComicImages { request_id, result });
+    });
+}
+
+fn spawn_comic_page(
+    tx: &Sender<Msg>,
+    site: Box<dyn Site>,
+    chapter: Chapter,
+    url: String,
+    page: usize,
+    request_id: u64,
+    native_images: bool,
+) {
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let result = (|| -> std::result::Result<ComicImage, String> {
+            let bytes = site
+                .image_bytes(&chapter, &url)
+                .map_err(|e| e.to_string())?;
+            let img = image::load_from_memory(&bytes)
+                .map_err(|e| format!("không đọc được ảnh trang {}: {e}", page + 1))?;
+            if native_images {
+                let png = comic_graphics::encode_png(img, bytes)
+                    .map_err(|e| format!("không chuẩn bị được ảnh trang {}: {e}", page + 1))?;
+                return Ok(ComicImage {
+                    w: png.0,
+                    h: png.1,
+                    rgb: Vec::new(),
+                    png: Some(png.2.into()),
+                });
+            }
+            let img = img.resize(
+                COMIC_IMAGE_WIDTH,
+                u32::MAX,
+                image::imageops::FilterType::Triangle,
+            );
+            let rgb = img.to_rgb8();
+            Ok(ComicImage {
+                w: rgb.width(),
+                h: rgb.height(),
+                rgb: rgb.into_raw(),
+                png: None,
+            })
+        })();
+        let _ = tx.send(Msg::ComicPage {
+            request_id,
+            page,
+            result,
+        });
+    });
+}
+
 // ===================== Rendering =====================
 
 fn draw(f: &mut ratatui::Frame, app: &mut App) {
@@ -2547,7 +2968,9 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         Screen::LoadingStory { story, site, .. } => {
             draw_loading_story(f, area, site.display_name(), story, frame_idx, &mut app.hits)
         }
-        Screen::Reader(reader) => draw_reader(f, area, reader, frame_idx, &mut app.hits),
+        Screen::Reader(reader) => {
+            draw_reader(f, area, reader, frame_idx, &mut app.hits, app.comic_graphics)
+        }
     }
 }
 
@@ -2789,6 +3212,7 @@ fn draw_home(
         ("Click×2/Enter", "Đọc", theme::MINT),
         ("H", "Lịch sử", theme::GOLD),
         ("/", "Tìm kiếm", theme::TEAL),
+        ("v", "Chữ ⇄ Tranh", theme::LAVENDER),
         ("q", "Thoát", theme::CORAL),
     ]);
     f.render_widget(Paragraph::new(help), help_bar);
@@ -2838,7 +3262,17 @@ fn draw_home_top_bar(
     let btn_history_w = display_width(&btn_history_text) as u16;
     let right_total = btn_cat_w + 1 + btn_history_w + 1 + btn_search_w + 1;
 
-    // Phần bên trái: Brand + Site + Current Category badge
+    // Nút chuyển mode Truyện chữ ⇄ Truyện tranh (chỉ hiện khi còn đủ chỗ bên trái)
+    let mode_txt = if home.kind == StoryKind::Comic {
+        " 🖼️ Tranh ⇄ ".to_string()
+    } else {
+        " 📖 Chữ ⇄ ".to_string()
+    };
+    let mode_w = display_width(&mode_txt) as u16;
+    let show_mode = area.width >= 84;
+    let mode_w_used: usize = if show_mode { mode_w as usize + 1 } else { 0 };
+
+    // Phần bên trái: Brand + Site + Mode + Current Category badge
     let left_w = area.width.saturating_sub(right_total);
     let mut left_spans = vec![
         Span::styled(
@@ -2857,6 +3291,25 @@ fn draw_home_top_bar(
                 .add_modifier(Modifier::BOLD),
         ),
     ];
+    if show_mode {
+        left_spans.push(Span::styled(" ", Style::default().bg(theme::BG_HEADER)));
+        left_spans.push(Span::styled(
+            mode_txt.clone(),
+            Style::default()
+                .bg(theme::GOLD)
+                .fg(theme::BG_HEADER)
+                .add_modifier(Modifier::BOLD),
+        ));
+        let mode_x = area.x + 10 + 1 + (home.site_id.len() as u16 + 2) + 1;
+        if mode_x + mode_w <= area.x + left_w {
+            hits.btn_mode = Some(Rect {
+                x: mode_x,
+                y: area.y,
+                width: mode_w,
+                height: 1,
+            });
+        }
+    }
 
     if let Some((id, label)) = home.listings.get(home.listing) {
         let (group_name, group_color) = listing_group(id);
@@ -2865,6 +3318,7 @@ fn draw_home_top_bar(
             + 1
             + home.site_id.len()
             + 2
+            + mode_w_used
             + 3
             + display_width(group_name)
             + 3
@@ -4256,7 +4710,11 @@ fn draw_reader(
         .border_style(Style::default().fg(theme::BORDER_FOCUS))
         .title(Line::from(vec![
             Span::styled(
-                " 📖 Nội dung ",
+                if reader.is_comic() {
+                    " 🖼️ Tranh "
+                } else {
+                    " 📖 Nội dung "
+                },
                 Style::default()
                     .fg(theme::CYAN)
                     .add_modifier(Modifier::BOLD),
@@ -4290,6 +4748,9 @@ fn draw_reader(
                 .style(Style::default().fg(theme::CORAL)),
             text_area,
         );
+    } else if reader.is_comic() {
+        progress_pct =
+            draw_reader_comic(f, text_area, body_inner, reader, frame_idx, hits);
     } else if reader.content_loading && reader.content.is_none() {
         hits.reader_max_scroll = 0;
         f.render_widget(
@@ -4375,16 +4836,351 @@ fn draw_reader(
     draw_reader_top_bar(f, top_bar, reader, progress_pct, hits);
 
     // ---- Footer Keycaps ----
-    let footer = keycap_line(&[
-        ("j/k/Cuộn", "Cuộn đọc", theme::CYAN),
+    let mut footer_items: Vec<(&str, &str, Color)> = vec![
+        ("j/k/Cuộn", "Cuộn dọc", theme::CYAN),
         ("PgUp/PgDn/Space", "Lật trang", theme::TEAL),
         ("↑↓/[]", "Đổi chương", theme::GOLD),
-        ("m", "Ẩn/Hiện mục lục", theme::LAVENDER),
+        ("m", "Mục lục", theme::LAVENDER),
         ("r", "Tải lại", theme::MINT),
         ("Esc/b", "Quay lại", theme::ORANGE),
         ("q", "Thoát", theme::CORAL),
-    ]);
+    ];
+    if reader.is_comic() {
+        // Chèn ngay sau mục đầu để không bị cắt khi terminal hẹp.
+        footer_items.insert(1, ("+/-", "Zoom", theme::CORAL));
+        footer_items.insert(2, ("h/l", "Lướt ngang", theme::ORANGE));
+    }
+    let footer = keycap_line(&footer_items);
     f.render_widget(Paragraph::new(footer), footer_area);
+}
+
+/// Vẽ nội dung truyện tranh: các trang ảnh xếp dọc (dạng webtoon), mỗi trang
+/// render bằng ký tự half-block `▀` (màu trên = nửa trên điểm ảnh, nền = nửa dưới).
+/// Chỉ dòng trong vùng nhìn thấy mới được dựng thành Line để vẽ nhanh.
+fn draw_reader_comic(
+    f: &mut ratatui::Frame,
+    text_area: Rect,
+    body_inner: Rect,
+    reader: &mut ReaderState,
+    frame_idx: usize,
+    hits: &mut LayoutHits,
+) -> u16 {
+    let height = text_area.height as usize;
+    let ch_title = reader
+        .chapters
+        .get(reader.sel)
+        .map(|c| c.title.clone())
+        .unwrap_or_default();
+
+    if let Some(err) = &reader.comic.error {
+        hits.reader_max_scroll = 0;
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("  Lỗi tải ảnh chương: {err}"),
+                    Style::default().fg(theme::CORAL),
+                )),
+                Line::from(Span::styled(
+                    "  Nhấn r để tải lại chương.",
+                    Style::default().fg(theme::TEXT_MUTED),
+                )),
+            ]),
+            text_area,
+        );
+        return 0;
+    }
+
+    if reader.comic.loading_urls || reader.comic.pages.is_empty() {
+        hits.reader_max_scroll = 0;
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled(
+                        format!(" {} ", SPINNER[frame_idx % SPINNER.len()]),
+                        Style::default()
+                            .fg(theme::GOLD)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("Đang tải ảnh {ch_title}..."),
+                        Style::default().fg(theme::TEXT_PRIMARY),
+                    ),
+                ]),
+            ]),
+            text_area,
+        );
+        return 0;
+    }
+
+    let cols = (text_area.width as usize).min(200).max(1);
+    let zoom = reader.comic.zoom_eff();
+    // Độ lệch ngang không vượt quá phần ảnh bị tràn khỏi màn hình khi zoom.
+    let max_x_off = (cols * zoom as usize).saturating_sub(cols);
+    if reader.comic.x_off > max_x_off {
+        reader.comic.x_off = max_x_off;
+    }
+    let x_off = reader.comic.x_off;
+    let page_rows = |st: &ComicPageState| -> usize {
+        match st {
+            ComicPageState::Ready(img) => comic_display_rows(img, cols, zoom) + 1,
+            ComicPageState::Pending => 3,
+            ComicPageState::Failed(_) => 2,
+        }
+    };
+    let total_lines: usize = reader.comic.pages.iter().map(|p| page_rows(p)).sum();
+    let max_scroll = total_lines
+        .saturating_sub(height)
+        .min(u16::MAX as usize) as u16;
+    hits.reader_max_scroll = max_scroll;
+    if reader.scroll > max_scroll {
+        reader.scroll = max_scroll;
+    }
+    let progress_pct = if max_scroll == 0 {
+        100
+    } else {
+        ((reader.scroll as u32 * 100) / max_scroll as u32).min(100) as u16
+    };
+
+    let start = reader.scroll as usize;
+    let end = (start + height).min(total_lines);
+    let total_pages = reader.comic.pages.len();
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(end.saturating_sub(start));
+    let mut offset = 0usize;
+    for (pi, st) in reader.comic.pages.iter().enumerate() {
+        let rows = page_rows(st);
+        let page_start = offset;
+        offset += rows;
+        if offset <= start || page_start >= end {
+            continue;
+        }
+        for vi in page_start.max(start)..offset.min(end) {
+            let r = vi - page_start;
+            if r == 0 {
+                let label = format!("─ Trang {}/{} ─", pi + 1, total_pages);
+                let pad = cols.saturating_sub(display_width(&label)) / 2;
+                lines.push(Line::from(vec![
+                    Span::raw(" ".repeat(pad)),
+                    Span::styled(label, Style::default().fg(theme::TEXT_MUTED)),
+                ]));
+                continue;
+            }
+            match st {
+                ComicPageState::Ready(img) => {
+                    lines.push(comic_image_row(img, r - 1, cols, zoom, x_off));
+                }
+                ComicPageState::Pending => {
+                    if r == 1 {
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                format!(
+                                    " {} ",
+                                    SPINNER[frame_idx % SPINNER.len()]
+                                ),
+                                Style::default().fg(theme::GOLD),
+                            ),
+                            Span::styled(
+                                format!("Đang tải trang {}...", pi + 1),
+                                Style::default().fg(theme::TEXT_MUTED),
+                            ),
+                        ]));
+                    } else {
+                        lines.push(Line::raw(""));
+                    }
+                }
+                ComicPageState::Failed(e) => {
+                    lines.push(Line::from(Span::styled(
+                        truncate_ellipsis(&format!("  ✗ Lỗi tải trang {}: {e}", pi + 1), cols),
+                        Style::default().fg(theme::CORAL),
+                    )));
+                }
+            }
+        }
+    }
+
+    let render_area = Rect {
+        x: text_area.x + text_area.width.saturating_sub(cols as u16) / 2,
+        width: (cols as u16).min(text_area.width),
+        ..text_area
+    };
+    f.render_widget(Paragraph::new(lines), render_area);
+
+    let mut sb_state =
+        ScrollbarState::new(max_scroll.max(1) as usize).position(reader.scroll as usize);
+    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .thumb_symbol("┃")
+        .track_symbol(Some("│"))
+        .thumb_style(Style::default().fg(theme::CYAN))
+        .track_style(Style::default().fg(theme::TEXT_DIM));
+    f.render_stateful_widget(scrollbar, body_inner, &mut sb_state);
+
+    progress_pct
+}
+
+/// Chiều cao hiển thị (điểm ảnh ảo) của một trang ảnh ở mức zoom cho trước.
+/// Mỗi ô terminal chứa lưới 2×2 điểm ảnh ảo (khối góc phần tư) nên bề rộng
+/// ảo = `cols * 2 * zoom` điểm ảnh, chiều cao tỉ lệ theo ảnh gốc.
+fn comic_display_height_px(img: &ComicImage, cols: usize, zoom: u32) -> usize {
+    let virtual_w = cols * 2 * zoom.max(1) as usize;
+    ((img.h as usize * virtual_w) / (img.w.max(1) as usize)).max(1)
+}
+
+/// Số dòng terminal một trang ảnh chiếm ở mức zoom cho trước
+/// (mỗi dòng chứa 2 điểm ảnh dọc).
+fn comic_display_rows(img: &ComicImage, cols: usize, zoom: u32) -> usize {
+    comic_display_height_px(img, cols, zoom).div_ceil(2)
+}
+
+/// Màu trung bình của vùng chữ nhật điểm ảnh `[x0,x1) × [y0,y1)` trong ảnh.
+fn comic_avg_color(img: &ComicImage, x0: usize, x1: usize, y0: usize, y1: usize) -> Color {
+    let w = img.w.max(1) as usize;
+    let h = img.h.max(1) as usize;
+    let x0 = x0.min(w - 1);
+    let x1 = x1.clamp(x0 + 1, w);
+    let y0 = y0.min(h - 1);
+    let y1 = y1.clamp(y0 + 1, h);
+    let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+    for y in y0..y1 {
+        let row_base = y * w * 3;
+        for x in x0..x1 {
+            let i = row_base + x * 3;
+            if i + 2 < img.rgb.len() {
+                r += img.rgb[i] as u32;
+                g += img.rgb[i + 1] as u32;
+                b += img.rgb[i + 2] as u32;
+                n += 1;
+            }
+        }
+    }
+    if n == 0 {
+        return Color::Rgb(0, 0, 0);
+    }
+    Color::Rgb((r / n) as u8, (g / n) as u8, (b / n) as u8)
+}
+
+/// Dựng một ô khối góc phần tư (2×2 điểm ảnh ảo trong một ô terminal) từ ảnh:
+/// 4 điểm ảnh được gom thành 2 cụm màu (nền + nét) giống cách chafa hoạt động,
+/// cho độ phân giải ngang/dọc gấp đôi half-block — chữ trong bong bóng rõ hơn hẳn.
+fn comic_quad_cell(
+    img: &ComicImage,
+    vx: usize,
+    vy: usize,
+    virtual_w: usize,
+    dh: usize,
+) -> Span<'static> {
+    let w = img.w.max(1) as usize;
+    let h = img.h.max(1) as usize;
+    let sample = |px: usize, py: usize| -> (i32, i32, i32) {
+        let sx0 = px * w / virtual_w;
+        let sx1 = ((px + 1) * w / virtual_w).max(sx0 + 1);
+        let sy0 = py * h / dh;
+        let sy1 = ((py + 1) * h / dh).max(sy0 + 1);
+        match comic_avg_color(img, sx0, sx1, sy0, sy1) {
+            Color::Rgb(r, g, b) => (r as i32, g as i32, b as i32),
+            _ => (0, 0, 0),
+        }
+    };
+    // Thứ tự: trên-trái, trên-phải, dưới-trái, dưới-phải.
+    let cells = [
+        sample(vx, vy),
+        sample(vx + 1, vy),
+        sample(vx, vy + 1),
+        sample(vx + 1, vy + 1),
+    ];
+    let dist2 = |a: (i32, i32, i32), b: (i32, i32, i32)| -> i32 {
+        (a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1) + (a.2 - b.2) * (a.2 - b.2)
+    };
+    // Cụm 2 = màu khác xa nhất so với góc trên-trái.
+    let mut other = cells[0];
+    let mut farthest = -1i32;
+    for c in cells {
+        let d = dist2(cells[0], c);
+        if d > farthest {
+            farthest = d;
+            other = c;
+        }
+    }
+    let to_color = |c: (i32, i32, i32)| Color::Rgb(c.0 as u8, c.1 as u8, c.2 as u8);
+    if farthest <= 384 {
+        // 4 điểm ảnh gần như một màu → ô đặc với màu trung bình.
+        let avg = (
+            cells.iter().map(|c| c.0).sum::<i32>() / 4,
+            cells.iter().map(|c| c.1).sum::<i32>() / 4,
+            cells.iter().map(|c| c.2).sum::<i32>() / 4,
+        );
+        return Span::styled("█", Style::default().fg(to_color(avg)));
+    }
+    // Gán mỗi điểm ảnh vào cụm gần nhất; cụm của góc trên-trái làm "nét" (fg).
+    let bits = [0b1000u8, 0b0100, 0b0010, 0b0001]; // TL TR BL BR
+    let mut mask = 0u8;
+    let (mut fg_sum, mut fg_n) = ((0i32, 0i32, 0i32), 0i32);
+    let (mut bg_sum, mut bg_n) = ((0i32, 0i32, 0i32), 0i32);
+    for (i, c) in cells.iter().enumerate() {
+        if dist2(*c, cells[0]) <= dist2(*c, other) {
+            mask |= bits[i];
+            fg_sum.0 += c.0;
+            fg_sum.1 += c.1;
+            fg_sum.2 += c.2;
+            fg_n += 1;
+        } else {
+            bg_sum.0 += c.0;
+            bg_sum.1 += c.1;
+            bg_sum.2 += c.2;
+            bg_n += 1;
+        }
+    }
+    let avg_of = |s: (i32, i32, i32), n: i32| -> Color {
+        if n <= 0 {
+            Color::Rgb(0, 0, 0)
+        } else {
+            to_color((s.0 / n, s.1 / n, s.2 / n))
+        }
+    };
+    let ch = match mask {
+        0b1111 => "█",
+        0b1110 => "▛",
+        0b1101 => "▜",
+        0b1011 => "▙",
+        0b0111 => "▟",
+        0b1100 => "▀",
+        0b0011 => "▄",
+        0b1010 => "▌",
+        0b0101 => "▐",
+        0b1001 => "▚",
+        0b0110 => "▞",
+        0b1000 => "▘",
+        0b0100 => "▝",
+        0b0010 => "▖",
+        0b0001 => "▗",
+        _ => " ",
+    };
+    Span::styled(
+        ch,
+        Style::default()
+            .fg(avg_of(fg_sum, fg_n))
+            .bg(avg_of(bg_sum, bg_n)),
+    )
+}
+
+/// Dựng một dòng terminal từ ảnh: mỗi ô là một khối góc phần tư 2×2 điểm ảnh
+/// ảo (`x_off`/`zoom` tính theo ô như trước). Mỗi điểm ảnh ảo tương ứng một
+/// vùng trong ảnh gốc, được lấy mẫu trung bình theo vùng.
+fn comic_image_row(
+    img: &ComicImage,
+    row: usize,
+    cols: usize,
+    zoom: u32,
+    x_off: usize,
+) -> Line<'static> {
+    let virtual_w = cols * 2 * zoom.max(1) as usize;
+    let dh = comic_display_height_px(img, cols, zoom);
+    let mut spans = Vec::with_capacity(cols);
+    for x in 0..cols {
+        let vx = (x_off + x) * 2;
+        spans.push(comic_quad_cell(img, vx, row * 2, virtual_w, dh));
+    }
+    Line::from(spans)
 }
 
 fn draw_reader_top_bar(
@@ -5000,8 +5796,10 @@ fn listing_group(id: &str) -> (&'static str, Color) {
         ("Danh sách", theme::GOLD)
     } else if id.starts_with("the-loai/") {
         ("Thể loại", theme::LAVENDER)
-    } else if id.starts_with("top-truyen/") {
+    } else if id.starts_with("top-") || id.starts_with("top-truyen/") {
         ("Top", theme::CORAL)
+    } else if id == "truyen-hoan-thanh" {
+        ("Hoàn", theme::MINT)
     } else {
         ("Mục", theme::CYAN)
     }
@@ -5280,6 +6078,7 @@ mod tests {
             update_notice: None,
             screen: Screen::Home(HomeState {
                 site_id: "truyenfull",
+                kind: StoryKind::Novel,
                 listings,
                 listings_loading: false,
                 listing: 24, // thể loại thứ 25 — chắc chắn ngoài màn hình ban đầu!
@@ -5352,6 +6151,7 @@ mod tests {
             update_notice: None,
             screen: Screen::Home(HomeState {
                 site_id: "truyenfull",
+                kind: StoryKind::Novel,
                 listings: sample_listings(5),
                 listings_loading: false,
                 listing: 0,
@@ -5423,6 +6223,7 @@ mod tests {
             update_notice: None,
             screen: Screen::Home(HomeState {
                 site_id: "truyenfull",
+                kind: StoryKind::Novel,
                 listings: sample_listings(3),
                 listings_loading: false,
                 listing: 0,
@@ -5481,6 +6282,7 @@ mod tests {
             update_notice: None,
             screen: Screen::Home(HomeState {
                 site_id: "truyenfull",
+                kind: StoryKind::Novel,
                 listings: sample_listings(3),
                 listings_loading: false,
                 listing: 0,
@@ -5625,6 +6427,7 @@ mod tests {
                 story,
                 back: Back::Home(Box::new(HomeState {
                     site_id: "truyenfull",
+                kind: StoryKind::Novel,
                     listings: vec![],
                     listings_loading: false,
                     listing: 0,
@@ -5781,6 +6584,7 @@ mod tests {
                 prefetching: HashSet::new(),
                 scroll: 0,
                 wrapped_cache: None,
+                comic: ComicState::default(),
                 back: None,
             }),
             rx,
@@ -5834,5 +6638,185 @@ mod tests {
         } else {
             panic!("phải đang ở màn Reader");
         }
+    }
+
+    #[test]
+    fn comic_reader_renders_half_block_pages() {
+        use ratatui::backend::TestBackend;
+
+        let site = find_site("truyenqq").unwrap();
+        assert_eq!(site.kind(), StoryKind::Comic);
+        let story = Story {
+            slug: "hoa-son-tai-khoi-11376".to_string(),
+            url: "https://truyenqqko.com/truyen-tranh/hoa-son-tai-khoi-11376".to_string(),
+            title: "Hoa Sơn Tái Khởi".to_string(),
+            cover: None,
+            author: None,
+            description: None,
+            status: None,
+            genres: vec![],
+            latest_chapter: None,
+        };
+        let chapter = Chapter {
+            index: 1,
+            title: "Chương 1".to_string(),
+            url: "https://truyenqqko.com/truyen-tranh/hoa-son-tai-khoi-11376-chap-1".to_string(),
+        };
+        // Ảnh 4x40: nửa trên màu đỏ, nửa dưới màu xanh dương (đủ cao để phải cuộn).
+        let mut rgb = Vec::new();
+        for y in 0..40 {
+            let px: [u8; 3] = if y < 20 { [255, 0, 0] } else { [0, 0, 255] };
+            for _ in 0..4 {
+                rgb.extend(px);
+            }
+        }
+        let mut comic = ComicState::default();
+        comic.urls = vec!["https://img.example/0.jpg".to_string()];
+        comic.pages = vec![ComicPageState::Ready(Arc::new(ComicImage {
+            w: 4,
+            h: 40,
+            rgb,
+        }))];
+
+        let (tx, rx) = channel();
+        let mut toc_state = ListState::default();
+        toc_state.select(Some(0));
+        let mut app = App {
+            update_notice: None,
+            screen: Screen::Reader(ReaderState {
+                story_req_id: 3,
+                site,
+                story,
+                chapters: vec![chapter],
+                chapter_urls: HashSet::new(),
+                chapters_loading: false,
+                chapters_loaded_pages: 1,
+                chapters_total_pages: 1,
+                cancel_chapters: Arc::new(AtomicBool::new(false)),
+                sel: 0,
+                toc_cursor: 0,
+                toc_state,
+                show_toc: true,
+                content: None,
+                content_loading: false,
+                chapter_cache: HashMap::new(),
+                prefetching: HashSet::new(),
+                scroll: 0,
+                wrapped_cache: None,
+                comic,
+                back: None,
+            }),
+            rx,
+            tx,
+            frame: 0,
+            next_req_id: 10,
+            hits: LayoutHits::default(),
+            last_click: None,
+            quit: false,
+        };
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let buf = terminal.backend().buffer();
+        let rendered: String = buf.content().iter().map(|c| c.symbol()).collect();
+        const BLOCKS: &str = "▀▄█▘▝▖▗▌▐▚▞▛▜▙▟";
+        assert!(
+            rendered.chars().any(|c| BLOCKS.contains(c)),
+            "trang tranh phải render bằng khối điểm ảnh (half/quadrant block)"
+        );
+        assert!(rendered.contains("Trang 1/1"), "phải có nhãn trang: {rendered}");
+        assert!(rendered.contains("Mục lục"), "mục lục phải hiện mặc định");
+        assert!(app.hits.reader_max_scroll >= 1);
+    }
+
+    #[test]
+    fn quadrant_cell_picks_expected_glyphs() {
+        // Ảnh 2×2: trên đỏ, dưới xanh dương → cả ô = nửa trên ▀.
+        let mut img = ComicImage {
+            w: 2,
+            h: 2,
+            rgb: vec![255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255],
+        };
+        let line = comic_image_row(&img, 0, 1, 1, 0);
+        assert_eq!(line.spans[0].content.as_ref(), "▀");
+
+        // Chỉ góc trên-trái đỏ, còn lại xanh → ▘.
+        img.rgb = vec![255, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 255];
+        let line = comic_image_row(&img, 0, 1, 1, 0);
+        assert_eq!(line.spans[0].content.as_ref(), "▘");
+
+        // Cả ô một màu → █ đặc.
+        img.rgb = vec![10, 20, 30].repeat(4);
+        let line = comic_image_row(&img, 0, 1, 1, 0);
+        assert_eq!(line.spans[0].content.as_ref(), "█");
+    }
+
+    #[test]
+    fn v_key_switches_home_to_comic_mode() {
+        let (tx, rx) = channel();
+        let mut app = App {
+            update_notice: None,
+            screen: Screen::Home(HomeState {
+                site_id: "truyenfull",
+                kind: StoryKind::Novel,
+                listings: vec![("danh-sach/truyen-moi".into(), "Truyện mới".into())],
+                listings_loading: false,
+                listing: 0,
+                tab_scroll: 0,
+                pin_active_tab: true,
+                page: 1,
+                total_pages: 1,
+                auto_fill_pages_loaded: 0,
+                auto_fill_target: 56,
+                items: vec![],
+                list_state: ListState::default(),
+                loading: false,
+                request_id: 1,
+                note: String::new(),
+                picker: None,
+            }),
+            rx,
+            tx,
+            frame: 0,
+            next_req_id: 10,
+            hits: LayoutHits::default(),
+            last_click: None,
+            quit: false,
+        };
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+        );
+
+        match &app.screen {
+            Screen::Home(home) => {
+                assert_eq!(home.site_id, "truyenqq");
+                assert_eq!(home.kind, StoryKind::Comic);
+                assert!(home.listings.is_empty());
+                assert!(home.listings_loading);
+            }
+            _ => panic!("phải ở màn Home sau khi chuyển mode"),
+        }
+    }
+
+    #[test]
+    fn last_mode_roundtrips_and_defaults_to_novel() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("last_mode.txt");
+
+        // Chưa có file / nội dung lạ → truyện chữ.
+        assert_eq!(load_last_kind_from(&path), StoryKind::Novel);
+
+        save_last_kind_to(&path, StoryKind::Comic);
+        assert_eq!(load_last_kind_from(&path), StoryKind::Comic);
+
+        save_last_kind_to(&path, StoryKind::Novel);
+        assert_eq!(load_last_kind_from(&path), StoryKind::Novel);
+
+        std::fs::write(&path, "gibberish").unwrap();
+        assert_eq!(load_last_kind_from(&path), StoryKind::Novel);
     }
 }

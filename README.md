@@ -1,6 +1,6 @@
 # novel_cli
 
-CLI đọc truyện chữ đa nguồn (Rust). Truyện tranh sẽ thêm sau.
+CLI đọc truyện chữ & truyện tranh đa nguồn (Rust). Hai mode **Truyện chữ** và **Truyện tranh** chuyển qua lại bằng phím `v` (hoặc nút trên thanh trên cùng của trang chủ); app **nhớ mode cuối cùng** — đang ở mode tranh khi tắt thì lần mở sau vẫn vào mode tranh (file `last_mode.txt` trong thư mục dữ liệu). Lịch sử đã đọc dùng chung cho cả hai mode.
 
 ## Cài đặt
 
@@ -80,9 +80,10 @@ novel update               # cập nhật chương trình từ GitHub Releases
 novel search "tên truyện"  # tìm truyện trên TẤT CẢ trang kết quả (--limit N nếu muốn giới hạn)
 novel info <slug>          # thông tin truyện
 novel chapters <slug>      # TẤT CẢ chương trên mọi trang phân trang
-novel read <slug> 5        # đọc chương 5 (hoặc `last`), giữ dòng xuống + đoạn văn như bản gốc
-novel download <slug>      # tải full truyện ra .txt
-novel tui <slug>           # TUI đọc truyện trực tiếp
+novel read <slug> 5        # truyện chữ: đọc chương 5 (hoặc `last`); truyện tranh: liệt kê URL ảnh của chương
+novel download <slug>      # tải full truyện chữ ra .txt (truyện tranh chỉ đọc trong TUI)
+novel tui <slug>           # TUI đọc truyện trực tiếp (truyện tranh render bằng khối màu ▀▄)
+novel --site truyenqq ...  # chỉ thao tác trên truyện tranh (mặc định tìm trên mọi nguồn)
 novel --domain https://... <lệnh>   # override domain site thủ công
 ```
 
@@ -93,7 +94,7 @@ novel --domain https://... <lệnh>   # override domain site thủ công
 - **Trang chủ (browse)**:
   - Thanh thể loại **cuộn ngang tự động** (có nút `◀`/`▶`, luôn giữ thể loại đang chọn trong màn hình), phân màu theo nhóm (`Danh sách`, `Thể loại`, `Top`, `Hoàn`)
   - Tự động tải sẵn nhiều trang ban đầu để lấp đầy chiều cao màn hình + tải tiếp tự động khi cuộn gần cuối
-  - Phím: `Tab`/`←→`/`l`/`h` đổi thể loại, `g`/`c` mở **bảng chọn tất cả thể loại** (có lọc nhanh không dấu), `↑↓`/`j`/`k`/`PgUp`/`PgDn`/`Home`/`End` chọn truyện, `.`/`]` tải thêm trang, `,`/`[` trang trước, `r` tải lại, `Enter` đọc, `H` mở **lịch sử đã đọc**, `/` hoặc `s` tìm kiếm, `q`/`Esc` thoát
+  - Phím: `Tab`/`←→`/`l`/`h` đổi thể loại, `g`/`c` mở **bảng chọn tất cả thể loại** (có lọc nhanh không dấu), `↑↓`/`j`/`k`/`PgUp`/`PgDn`/`Home`/`End` chọn truyện, `.`/`]` tải thêm trang, `,`/`[` trang trước, `r` tải lại, `Enter` đọc, `H` mở **lịch sử đã đọc**, `v` chuyển mode **Truyện chữ ⇄ Truyện tranh**, `/` hoặc `s` tìm kiếm, `q`/`Esc` thoát. Nút `[📖 Chữ ⇄]`/`[🖼️ Tranh ⇄]` trên thanh trên cùng cũng chuyển mode khi bấm chuột
   - **Chuột**: click trực tiếp vào tab thể loại / mũi tên `◀`/`▶` / cuộn bánh xe trên thanh tab, click `[☰ Thể loại]` / `[🔍 Tìm kiếm]` / `[📚 Lịch sử]` trên thanh trên cùng hoặc `[📚 Lịch sử (H)]` ngay dưới danh sách truyện (cạnh nút phân trang; terminal hẹp sẽ rút thành `[📚 LS]` nhưng vẫn hiện) / `[◀ Trang trước]` / `[Tải thêm ▶]`, cuộn bánh xe danh sách truyện, click chọn truyện & click lần 2 (hoặc double-click) để mở đọc
 - **Lịch sử đã đọc**: lưu bằng SQLite tại thư mục dữ liệu ứng dụng; hiển thị truyện đang đọc và chương đã đọc. `↑↓`/`j`/`k` chọn, `Enter` hoặc click lần 2 để tiếp tục đúng chương, `Esc`/`b` quay lại, `q` thoát.
 - **Màn tìm kiếm**: gõ hoặc dán tên truyện → `Enter` (hoặc click `[↵ Tìm kiếm]`), `Ctrl+U` xóa nhanh, `Esc` quay lại
@@ -101,12 +102,16 @@ novel --domain https://... <lệnh>   # override domain site thủ công
 - **Màn đọc** (dùng chung cho cả `novel` và `novel tui <slug>`):
   - Phím: `j`/`k`/`u`/`d`/cuộn chuột cuộn nội dung, `PgUp`/`PgDn`/`Space` lật trang, `g`/`G`/`Home`/`End` đầu/cuối chương, `↑↓`/`←→`/`p`/`n`/`[`/`]` đổi chương, `1-9` nhảy chương, `m`/`Tab` ẩn/hiện mục lục, `r`/`Enter` tải lại, `Esc`/`b` quay lại, `q`/`Ctrl+C` thoát
   - **Chuột**: cuộn chuột bên trái để lướt mục lục & click chương bất kỳ để đọc ngay, cuộn chuột bên phải để đọc, click `[← Quay lại]` / `[☰ Mục lục]` / `[◀ Trước]` / `[Sau ▶]` / `[↻]` trên thanh công cụ
+  - **Truyện tranh**: ảnh các trang được tải dần (tối đa 4 trang cùng lúc) và render bằng khối góc phần tư (mỗi ô chữ chứa lưới điểm ảnh 2×2, độ nét gấp đôi half-block) xếp dọc như webtoon ngay trong màn hình trên, mục lục hiện mặc định như truyện chữ; nhấn `+`/`-` để zoom 1–4x và `h`/`l` lướt ngang khi đã zoom (đọc chữ trong bong bóng), `m` ẩn/hiện mục lục. Giảm cỡ chữ terminal (Ctrl+-) sẽ có thêm cột và ảnh nét hơn. Các phím cuộn/`PgDn`/`End`/đổi chương dùng như truyện chữ, `r` tải lại chương
 
 ## Nguồn truyện
 
-| id           | trang         | ghi chú                                                               |
-| ------------ | ------------- | --------------------------------------------------------------------- |
-| `truyenfull` | truyenfull.\* | domain tự probe song song + verify marker; clone/redirect giả bị loại |
+| id           | trang          | ghi chú                                                                                            |
+| ------------ | -------------- | -------------------------------------------------------------------------------------------------- |
+| `truyenfull` | truyenfull.\*  | truyện chữ; domain tự probe song song + verify marker; clone/redirect giả bị loại                  |
+| `truyenqq`   | truyenqqko.com | truyện tranh (20.000+ bộ); cần session cookie cho trang tìm kiếm; ảnh tải kèm Referer trang chương |
+
+NetTruyen là trang truyện tranh lớn nhất Việt Nam nhưng chặn bot rất gắt (Cloudflare từ chối kết nối ngay cả trước khi trả nội dung) nên chưa dùng làm nguồn được; TruyenQQ là lựa chọn lớn nhất còn lại truy cập được ổn định.
 
 Thêm nguồn mới: implement trait `Site` trong `src/site.rs`, đăng ký ở `registry()`.
 
@@ -117,7 +122,8 @@ Biết domain mới rồi thì chỉ tay ngay, không cần rebuild:
 
 ```bash
 novel --domain https://truyenfull.xxx search "..."
-# hoặc env: NOVEL_TRUYENFULL_BASE / NOVEL_TRUYENFULL_URL / NOVEL_DOMAIN
+novel --domain https://truyenqqko.com --site truyenqq search "..."
+# hoặc env: NOVEL_TRUYENFULL_BASE / NOVEL_TRUYENFULL_URL / NOVEL_DOMAIN (chữ), NOVEL_TRUYENQQ_BASE (tranh)
 ```
 
 Domain sống được cache trong thư mục dữ liệu của hệ điều hành: `~/.local/share/novel_cli/truyenfull_domain.txt` trên Linux (mặc định), `%APPDATA%\novel_cli\truyenfull_domain.txt` trên Windows.
@@ -150,6 +156,7 @@ src/
 ├── site.rs          # trait Site + registry
 ├── http.rs          # ureq agent (timeout), probe domain song song
 ├── sites/
-│   └── truyenfull.rs
+│   ├── truyenfull.rs    # truyện chữ
+│   └── truyenqq.rs      # truyện tranh (TruyenQQ)
 └── tui.rs           # ratatui: search → results → reader
 ```
