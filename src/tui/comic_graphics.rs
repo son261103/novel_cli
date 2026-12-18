@@ -25,13 +25,23 @@ impl Default for ComicGraphics {
 impl ComicGraphics {
     pub fn detect() -> Self {
         let mut graphics = Self::default();
-        let setting = std::env::var("NOVEL_COMIC_GRAPHICS").ok();
-        if setting.as_deref() == Some("blocks") {
-            return graphics;
+        let setting = std::env::var("NOVEL_COMIC_GRAPHICS")
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase());
+        match setting.as_deref() {
+            Some("blocks") => return graphics,
+            Some("kitty") => {
+                // Người dùng đã ép chế độ: không cần gửi capability query và
+                // không nên chờ phản hồi của terminal.
+                graphics.enabled = true;
+                graphics.update_cell_size();
+                return graphics;
+            }
+            _ => {}
         }
+
         let reply = query_terminal();
-        graphics.enabled = setting.as_deref() == Some("kitty")
-            || reply.contains("\x1b_Gi=31;OK\x1b\\");
+        graphics.enabled = reply.contains("\x1b_Gi=31;OK\x1b\\");
         if let Some(size) = cell_size_from_reply(&reply) {
             graphics.cell_size = size;
         }
@@ -50,11 +60,18 @@ impl ComicGraphics {
         }
     }
 
-    pub fn page_rows(self, width: u32, height: u32, columns: usize) -> usize {
+    /// Số dòng terminal cần dùng để hiển thị trọn chiều cao ảnh khi ảnh được
+    /// thu nhỏ vừa đúng số cột của vùng đọc.
+    ///
+    /// Với Kitty graphics, `zoom` chỉ crop theo chiều ngang nhưng vẫn giữ
+    /// chiều cao gốc. Vì vậy ảnh sẽ cao hơn ở các mức zoom lớn.
+    pub fn page_rows(self, width: u32, height: u32, columns: usize, zoom: u32) -> usize {
+        let zoom = zoom.max(1) as u64;
+        let source_width = (u64::from(width.max(1)) + zoom - 1) / zoom;
         let (cell_width, cell_height) = self.cell_size;
         let display_width = columns as u64 * u64::from(cell_width);
         let rows = (u64::from(height) * display_width)
-            .div_ceil(u64::from(width.max(1)) * u64::from(cell_height));
+            .div_ceil(source_width * u64::from(cell_height));
         rows.max(1) as usize
     }
 }
@@ -79,35 +96,51 @@ fn query_terminal() -> String {
     if !stdin.is_terminal() || !stdout.is_terminal() || std::env::var_os("TMUX").is_some() {
         return String::new();
     }
-    // Kitty query, cell dimensions, then primary DA to delimit the responses.
-    let query = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[c";
-    if stdout.write_all(query).and_then(|()| stdout.flush()).is_err() {
+
+    // Ở canonical mode, terminal giữ phản hồi trong line discipline cho tới khi
+    // có newline. Bật raw mode tạm thời để query trả về ngay, rồi khôi phục
+    // chế độ terminal trước khi ratatui khởi tạo.
+    let raw_was_enabled = crossterm::terminal::is_raw_mode_enabled().unwrap_or(false);
+    if !raw_was_enabled && crossterm::terminal::enable_raw_mode().is_err() {
         return String::new();
     }
+
+    // Kitty query, cell dimensions, then primary DA to delimit the responses.
+    let query = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[c";
+    let write_ok = stdout
+        .write_all(query)
+        .and_then(|()| stdout.flush())
+        .is_ok();
     let deadline = Instant::now() + Duration::from_millis(250);
     let mut reply = String::new();
     let mut buffer = [0; 256];
     let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
-    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-        let timeout = Timespec {
-            tv_sec: 0,
-            tv_nsec: remaining.subsec_nanos().into(),
-        };
-        if !matches!(poll(&mut fds, Some(&timeout)), Ok(1))
-            || !fds[0].revents().contains(PollFlags::IN)
-        {
-            break;
+    if write_ok {
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            let timeout = Timespec {
+                tv_sec: 0,
+                tv_nsec: remaining.subsec_nanos().into(),
+            };
+            if !matches!(poll(&mut fds, Some(&timeout)), Ok(1))
+                || !fds[0].revents().contains(PollFlags::IN)
+            {
+                break;
+            }
+            let Ok(len) = rustix::io::read(&stdin, &mut buffer[..]) else {
+                break;
+            };
+            if len == 0 {
+                break;
+            }
+            reply.push_str(&String::from_utf8_lossy(&buffer[..len]));
+            if reply.rsplit_once("\x1b[?").is_some_and(|(_, da)| da.contains('c')) {
+                break;
+            }
         }
-        let Ok(len) = rustix::io::read(&stdin, &mut buffer[..]) else {
-            break;
-        };
-        if len == 0 {
-            break;
-        }
-        reply.push_str(&String::from_utf8_lossy(&buffer[..len]));
-        if reply.rsplit_once("\x1b[?").is_some_and(|(_, da)| da.contains('c')) {
-            break;
-        }
+    }
+
+    if !raw_was_enabled {
+        let _ = crossterm::terminal::disable_raw_mode();
     }
     reply
 }
@@ -237,11 +270,103 @@ fn transmit(out: &mut impl Write, id: u32, png: &[u8]) -> io::Result<()> {
 }
 
 fn place(out: &mut impl Write, id: u32, image: &ImagePlacement) -> io::Result<()> {
-    let Rect { x, y, width, height } = image.area;
-    crossterm::queue!(out, MoveTo(x, y))?;
-    let (x, y, w, h) = image.source;
+    let Rect {
+        x: area_x,
+        y: area_y,
+        width,
+        height,
+    } = image.area;
+    // Vị trí placement là tọa độ ô terminal. `source` bên dưới là tọa độ pixel
+    // của ảnh và phải được truyền đúng qua x/y/w/h của Kitty protocol.
+    crossterm::queue!(out, MoveTo(area_x, area_y))?;
+    let (source_x, source_y, source_width, source_height) = image.source;
     write!(
         out,
-        "\x1b_Ga=p,i={id},p=1,q=2,C=1,x={x},y={y},w={w},h={h},c={width},r={height}\x1b\\"
+        "\x1b_Ga=p,i={id},p=1,q=2,C=1,z=-1,x={source_x},y={source_y},w={source_width},h={source_height},c={width},r={height}\x1b\\"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placement_uses_cell_coordinates_for_position_and_pixels_for_crop() {
+        let image = ImagePlacement {
+            png: Arc::from(vec![1, 2, 3]),
+            area: Rect {
+                x: 10,
+                y: 4,
+                width: 20,
+                height: 8,
+            },
+            source: (100, 200, 300, 400),
+        };
+        let mut out = Vec::new();
+        place(&mut out, 42, &image).unwrap();
+        let command = String::from_utf8(out).unwrap();
+
+        assert!(
+            command.starts_with("\x1b[5;11H"),
+            "placement phải đưa cursor tới ô terminal: {command:?}"
+        );
+        assert!(command.contains("x=100,y=200,w=300,h=400"));
+        assert!(command.contains("c=20,r=8"));
+        assert!(command.contains("z=-1"));
+    }
+
+    #[test]
+    fn zoom_increases_native_page_height() {
+        let graphics = ComicGraphics {
+            enabled: true,
+            cell_size: (10, 20),
+        };
+        assert_eq!(graphics.page_rows(100, 200, 10, 1), 10);
+        assert_eq!(graphics.page_rows(100, 200, 10, 2), 20);
+    }
+
+    #[test]
+    fn image_display_reuses_data_and_replaces_moved_placement() {
+        let png: Arc<[u8]> = Arc::from(vec![1, 2, 3, 4]);
+        let mut display = ImageDisplay::default();
+        let first = ImagePlacement {
+            png: Arc::clone(&png),
+            area: Rect {
+                x: 2,
+                y: 3,
+                width: 10,
+                height: 5,
+            },
+            source: (0, 0, 100, 200),
+        };
+
+        let mut out = Vec::new();
+        display.draw(&mut out, std::slice::from_ref(&first)).unwrap();
+        let first_command = String::from_utf8(out).unwrap();
+        assert!(first_command.contains("a=t"));
+        assert!(first_command.contains("a=p"));
+
+        let mut unchanged = Vec::new();
+        display.draw(&mut unchanged, std::slice::from_ref(&first)).unwrap();
+        assert!(unchanged.is_empty());
+
+        let moved = ImagePlacement {
+            area: Rect {
+                x: 2,
+                y: 4,
+                width: 10,
+                height: 5,
+            },
+            ..first.clone()
+        };
+        let mut moved_out = Vec::new();
+        display.draw(&mut moved_out, std::slice::from_ref(&moved)).unwrap();
+        let moved_command = String::from_utf8(moved_out).unwrap();
+        assert!(!moved_command.contains("a=t"));
+        assert!(moved_command.contains("a=p"));
+
+        let mut deleted = Vec::new();
+        display.draw(&mut deleted, &[]).unwrap();
+        assert!(String::from_utf8(deleted).unwrap().contains("a=d"));
+    }
 }

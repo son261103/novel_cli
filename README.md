@@ -82,7 +82,7 @@ novel info <slug>          # thông tin truyện
 novel chapters <slug>      # TẤT CẢ chương trên mọi trang phân trang
 novel read <slug> 5        # truyện chữ: đọc chương 5 (hoặc `last`); truyện tranh: liệt kê URL ảnh của chương
 novel download <slug>      # tải full truyện chữ ra .txt (truyện tranh chỉ đọc trong TUI)
-novel tui <slug>           # TUI đọc truyện trực tiếp (truyện tranh render bằng khối màu ▀▄)
+novel tui <slug>           # TUI đọc truyện trực tiếp (dùng ảnh gốc nếu terminal hỗ trợ Kitty, không thì dùng khối màu ▀▄)
 novel --site truyenqq ...  # chỉ thao tác trên truyện tranh (mặc định tìm trên mọi nguồn)
 novel --domain https://... <lệnh>   # override domain site thủ công
 ```
@@ -102,7 +102,21 @@ novel --domain https://... <lệnh>   # override domain site thủ công
 - **Màn đọc** (dùng chung cho cả `novel` và `novel tui <slug>`):
   - Phím: `j`/`k`/`u`/`d`/cuộn chuột cuộn nội dung, `PgUp`/`PgDn`/`Space` lật trang, `g`/`G`/`Home`/`End` đầu/cuối chương, `↑↓`/`←→`/`p`/`n`/`[`/`]` đổi chương, `1-9` nhảy chương, `m`/`Tab` ẩn/hiện mục lục, `r`/`Enter` tải lại, `Esc`/`b` quay lại, `q`/`Ctrl+C` thoát
   - **Chuột**: cuộn chuột bên trái để lướt mục lục & click chương bất kỳ để đọc ngay, cuộn chuột bên phải để đọc, click `[← Quay lại]` / `[☰ Mục lục]` / `[◀ Trước]` / `[Sau ▶]` / `[↻]` trên thanh công cụ
-  - **Truyện tranh**: ảnh các trang được tải dần (tối đa 4 trang cùng lúc) và render bằng khối góc phần tư (mỗi ô chữ chứa lưới điểm ảnh 2×2, độ nét gấp đôi half-block) xếp dọc như webtoon ngay trong màn hình trên, mục lục hiện mặc định như truyện chữ; nhấn `+`/`-` để zoom 1–4x và `h`/`l` lướt ngang khi đã zoom (đọc chữ trong bong bóng), `m` ẩn/hiện mục lục. Giảm cỡ chữ terminal (Ctrl+-) sẽ có thêm cột và ảnh nét hơn. Các phím cuộn/`PgDn`/`End`/đổi chương dùng như truyện chữ, `r` tải lại chương
+  - **Truyện tranh**: ảnh các trang được tải dần (tối đa 4 trang cùng lúc). Terminal hỗ trợ Kitty graphics sẽ hiển thị ảnh gốc và được clip theo đúng vùng đọc; terminal khác dùng khối góc phần tư (mỗi ô chữ chứa lưới điểm ảnh 2×2, độ nét gấp đôi half-block) xếp dọc như webtoon ngay trong màn hình trên, mục lục hiện mặc định như truyện chữ; nhấn `+`/`-` để zoom 1–4x và `h`/`l` lướt ngang khi đã zoom (đọc chữ trong bong bóng), `m` ẩn/hiện mục lục. Giảm cỡ chữ terminal (Ctrl+-) sẽ có thêm cột và ảnh nét hơn. Các phím cuộn/`PgDn`/`End`/đổi chương dùng như truyện chữ, `r` tải lại chương
+
+Có thể ép chế độ hiển thị ảnh khi terminal không tự nhận diện:
+
+```bash
+# Ép dùng ảnh gốc qua Kitty graphics (terminal phải hỗ trợ giao thức này)
+NOVEL_COMIC_GRAPHICS=kitty novel
+
+# Ép dùng khối màu, tương thích mọi terminal
+NOVEL_COMIC_GRAPHICS=blocks novel
+```
+
+Trên PowerShell: `$env:NOVEL_COMIC_GRAPHICS="blocks"; .\novel.exe` (hoặc đổi `"blocks"` thành `"kitty"`).
+
+Lưu ý: terminal tích hợp bên trong IDE (VS Code, Antigravity, ...) thường không hỗ trợ Kitty graphics, nên ảnh sẽ được vẽ bằng khối màu. Muốn xem ảnh gốc, hãy chạy Novel trong terminal độc lập hỗ trợ giao thức này (Kitty, Ghostty hoặc WezTerm). Trên Unix, Novel tự dò hỗ trợ; trên Windows, hãy đặt `NOVEL_COMIC_GRAPHICS=kitty` nếu terminal của bạn hỗ trợ giao thức Kitty.
 
 ## Nguồn truyện
 

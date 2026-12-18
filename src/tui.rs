@@ -644,8 +644,10 @@ pub fn run(site: &dyn Site, story: &Story, chapters: &[Chapter]) -> Result<()> {
 }
 
 fn run_tui(build_initial: impl FnOnce(&Sender<Msg>) -> Screen) -> Result<()> {
-    let mut terminal = ratatui::init();
+    // Probe Kitty graphics trước khi ratatui/crossterm chuyển terminal sang
+    // raw mode và alternate screen.
     let mut comic_graphics = ComicGraphics::detect();
+    let mut terminal = ratatui::init();
     let _ = crossterm::execute!(
         io::stdout(),
         event::EnableMouseCapture,
@@ -4578,6 +4580,7 @@ fn draw_reader(
     reader: &mut ReaderState,
     frame_idx: usize,
     hits: &mut LayoutHits,
+    comic_graphics: ComicGraphics,
 ) {
     let vchunks = Layout::default()
         .direction(Direction::Vertical)
@@ -4749,8 +4752,15 @@ fn draw_reader(
             text_area,
         );
     } else if reader.is_comic() {
-        progress_pct =
-            draw_reader_comic(f, text_area, body_inner, reader, frame_idx, hits);
+        progress_pct = draw_reader_comic(
+            f,
+            text_area,
+            body_inner,
+            reader,
+            frame_idx,
+            hits,
+            comic_graphics,
+        );
     } else if reader.content_loading && reader.content.is_none() {
         hits.reader_max_scroll = 0;
         f.render_widget(
@@ -4864,6 +4874,7 @@ fn draw_reader_comic(
     reader: &mut ReaderState,
     frame_idx: usize,
     hits: &mut LayoutHits,
+    comic_graphics: ComicGraphics,
 ) -> u16 {
     let height = text_area.height as usize;
     let ch_title = reader
@@ -4922,8 +4933,12 @@ fn draw_reader_comic(
         reader.comic.x_off = max_x_off;
     }
     let x_off = reader.comic.x_off;
+    let native_images = comic_graphics.enabled;
     let page_rows = |st: &ComicPageState| -> usize {
         match st {
+            ComicPageState::Ready(img) if native_images && img.png.is_some() => {
+                comic_graphics.page_rows(img.w, img.h, cols, zoom) + 1
+            }
             ComicPageState::Ready(img) => comic_display_rows(img, cols, zoom) + 1,
             ComicPageState::Pending => 3,
             ComicPageState::Failed(_) => 2,
@@ -4946,7 +4961,13 @@ fn draw_reader_comic(
     let start = reader.scroll as usize;
     let end = (start + height).min(total_lines);
     let total_pages = reader.comic.pages.len();
+    let render_area = Rect {
+        x: text_area.x + text_area.width.saturating_sub(cols as u16) / 2,
+        width: (cols as u16).min(text_area.width),
+        ..text_area
+    };
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(end.saturating_sub(start));
+    let mut placements: Vec<ImagePlacement> = Vec::new();
     let mut offset = 0usize;
     for (pi, st) in reader.comic.pages.iter().enumerate() {
         let rows = page_rows(st);
@@ -4955,7 +4976,9 @@ fn draw_reader_comic(
         if offset <= start || page_start >= end {
             continue;
         }
-        for vi in page_start.max(start)..offset.min(end) {
+        let visible_start = page_start.max(start);
+        let visible_end = offset.min(end);
+        for vi in visible_start..visible_end {
             let r = vi - page_start;
             if r == 0 {
                 let label = format!("─ Trang {}/{} ─", pi + 1, total_pages);
@@ -4967,6 +4990,11 @@ fn draw_reader_comic(
                 continue;
             }
             match st {
+                ComicPageState::Ready(img) if native_images && img.png.is_some() => {
+                    // Kitty sẽ vẽ ảnh bên dưới các ô text. Vùng text vẫn cần
+                    // giữ đúng số dòng để nhãn trang và scrollbar không lệch.
+                    lines.push(Line::raw(""));
+                }
                 ComicPageState::Ready(img) => {
                     lines.push(comic_image_row(img, r - 1, cols, zoom, x_off));
                 }
@@ -4997,14 +5025,45 @@ fn draw_reader_comic(
                 }
             }
         }
+
+        if let ComicPageState::Ready(img) = st {
+            let Some(png) = img.png.as_ref() else {
+                continue;
+            };
+            if !native_images || rows <= 1 {
+                continue;
+            }
+            let logical_rows = rows - 1;
+            let image_doc_start = page_start + 1;
+            let image_visible_start = visible_start.max(image_doc_start);
+            let image_visible_end = visible_end.min(page_start + rows);
+            if image_visible_start >= image_visible_end {
+                continue;
+            }
+            let visible_offset = image_visible_start - image_doc_start;
+            let visible_rows = image_visible_end - image_visible_start;
+            let viewport_row = image_visible_start - start;
+            let Some(placement) = native_comic_placement(
+                img,
+                png,
+                cols,
+                zoom,
+                x_off,
+                max_x_off,
+                logical_rows,
+                visible_offset,
+                visible_rows,
+                render_area.x,
+                text_area.y + viewport_row as u16,
+            ) else {
+                continue;
+            };
+            placements.push(placement);
+        }
     }
 
-    let render_area = Rect {
-        x: text_area.x + text_area.width.saturating_sub(cols as u16) / 2,
-        width: (cols as u16).min(text_area.width),
-        ..text_area
-    };
     f.render_widget(Paragraph::new(lines), render_area);
+    hits.comic_placements = placements;
 
     let mut sb_state =
         ScrollbarState::new(max_scroll.max(1) as usize).position(reader.scroll as usize);
@@ -5016,6 +5075,69 @@ fn draw_reader_comic(
     f.render_stateful_widget(scrollbar, body_inner, &mut sb_state);
 
     progress_pct
+}
+
+/// Tạo placement Kitty cho phần ảnh đang nằm trong viewport.
+///
+/// Kitty protocol dùng hai loại tọa độ khác nhau:
+/// - vị trí hiển thị: ô terminal (`area`);
+/// - vùng ảnh nguồn: pixel (`source`).
+///
+/// Hàm này chỉ đưa phần ảnh đang nhìn thấy vào placement. Nhờ vậy ảnh không
+/// tràn sang mục lục, toolbar hoặc footer khi người dùng cuộn.
+#[allow(clippy::too_many_arguments)]
+fn native_comic_placement(
+    img: &ComicImage,
+    png: &Arc<[u8]>,
+    columns: usize,
+    zoom: u32,
+    x_off: usize,
+    max_x_off: usize,
+    logical_rows: usize,
+    visible_offset: usize,
+    visible_rows: usize,
+    area_x: u16,
+    area_y: u16,
+) -> Option<ImagePlacement> {
+    if columns == 0 || visible_rows == 0 || logical_rows == 0 {
+        return None;
+    }
+    let zoom = zoom.max(1) as u64;
+    let image_width = img.w.max(1);
+    let image_height = img.h.max(1);
+
+    // Zoom giữ nguyên chiều cao ảnh nhưng crop ngang, nên ảnh hiển thị cao
+    // hơn và người dùng có thể lướt ngang qua phần còn lại.
+    let source_width = ((u64::from(image_width) + zoom - 1) / zoom) as u32;
+    let source_width = source_width.clamp(1, image_width);
+    let source_x_max = image_width.saturating_sub(source_width);
+    let source_x = if max_x_off == 0 || source_x_max == 0 {
+        0
+    } else {
+        ((x_off.min(max_x_off) as u64 * u64::from(source_x_max)) / max_x_off as u64) as u32
+    };
+
+    // Crop theo đúng phần chiều cao đang hiện trong viewport.
+    let visible_offset = visible_offset.min(logical_rows.saturating_sub(1));
+    let visible_end = (visible_offset + visible_rows).min(logical_rows);
+    let source_y = ((visible_offset as u64 * u64::from(image_height))
+        / logical_rows as u64) as u32;
+    let source_y_end = (((visible_end as u64 * u64::from(image_height))
+        + logical_rows as u64
+        - 1)
+        / logical_rows as u64) as u32;
+    let source_height = source_y_end.saturating_sub(source_y).max(1);
+
+    Some(ImagePlacement {
+        png: Arc::clone(png),
+        area: Rect {
+            x: area_x,
+            y: area_y,
+            width: columns.min(u16::MAX as usize) as u16,
+            height: visible_rows.min(u16::MAX as usize) as u16,
+        },
+        source: (source_x, source_y, source_width, source_height),
+    })
 }
 
 /// Chiều cao hiển thị (điểm ảnh ảo) của một trang ảnh ở mức zoom cho trước.
@@ -5951,6 +6073,7 @@ mod tests {
         use ratatui::backend::TestBackend;
         let (tx, rx) = channel();
         let mut app = App {
+            comic_graphics: ComicGraphics::default(),
             update_notice: None,
             screen: Screen::Search {
                 input: String::new(),
@@ -6075,6 +6198,7 @@ mod tests {
         let mut list_state = ListState::default();
         list_state.select(Some(0));
         let mut app = App {
+            comic_graphics: ComicGraphics::default(),
             update_notice: None,
             screen: Screen::Home(HomeState {
                 site_id: "truyenfull",
@@ -6148,6 +6272,7 @@ mod tests {
     fn autofill_triggers_when_page1_does_not_fill_viewport() {
         let (tx, rx) = channel();
         let mut app = App {
+            comic_graphics: ComicGraphics::default(),
             update_notice: None,
             screen: Screen::Home(HomeState {
                 site_id: "truyenfull",
@@ -6220,6 +6345,7 @@ mod tests {
 
         let (tx, rx) = channel();
         let mut app = App {
+            comic_graphics: ComicGraphics::default(),
             update_notice: None,
             screen: Screen::Home(HomeState {
                 site_id: "truyenfull",
@@ -6279,6 +6405,7 @@ mod tests {
 
         let (tx, rx) = channel();
         let mut app = App {
+            comic_graphics: ComicGraphics::default(),
             update_notice: None,
             screen: Screen::Home(HomeState {
                 site_id: "truyenfull",
@@ -6361,6 +6488,7 @@ mod tests {
         let mut list_state = ListState::default();
         list_state.select(Some(0));
         let mut app = App {
+            comic_graphics: ComicGraphics::default(),
             update_notice: None,
             screen: Screen::History {
                 entries,
@@ -6420,6 +6548,7 @@ mod tests {
             .collect();
         let (tx, rx) = channel();
         let mut app = App {
+            comic_graphics: ComicGraphics::default(),
             update_notice: None,
             screen: Screen::LoadingStory {
                 request_id: 4,
@@ -6493,6 +6622,7 @@ mod tests {
         };
         let (tx, rx) = channel();
         let mut app = App {
+            comic_graphics: ComicGraphics::default(),
             update_notice: None,
             screen: Screen::LoadingStory {
                 request_id: 4,
@@ -6563,6 +6693,7 @@ mod tests {
         chapter_urls.insert(chapter_url_key(&ch1.url));
 
         let mut app = App {
+            comic_graphics: ComicGraphics::default(),
             update_notice: None,
             screen: Screen::Reader(ReaderState {
                 story_req_id: 7,
@@ -6676,12 +6807,14 @@ mod tests {
             w: 4,
             h: 40,
             rgb,
+            png: None,
         }))];
 
         let (tx, rx) = channel();
         let mut toc_state = ListState::default();
         toc_state.select(Some(0));
         let mut app = App {
+            comic_graphics: ComicGraphics::default(),
             update_notice: None,
             screen: Screen::Reader(ReaderState {
                 story_req_id: 3,
@@ -6732,12 +6865,45 @@ mod tests {
     }
 
     #[test]
+    fn native_placement_crops_visible_pixels_without_moving_to_source_coordinates() {
+        let png: Arc<[u8]> = Arc::from(vec![1, 2, 3, 4]);
+        let img = ComicImage {
+            w: 1000,
+            h: 2000,
+            rgb: Vec::new(),
+            png: Some(Arc::clone(&png)),
+        };
+        let placement = native_comic_placement(
+            &img,
+            &png,
+            80,
+            2,
+            40,
+            80,
+            100,
+            20,
+            10,
+            12,
+            7,
+        )
+        .unwrap();
+
+        assert_eq!(placement.area.x, 12);
+        assert_eq!(placement.area.y, 7);
+        assert_eq!(placement.area.width, 80);
+        assert_eq!(placement.area.height, 10);
+        // Zoom 2 crop còn 500 pixel ngang; ảnh cao 2000 pixel.
+        assert_eq!(placement.source, (250, 400, 500, 200));
+    }
+
+    #[test]
     fn quadrant_cell_picks_expected_glyphs() {
         // Ảnh 2×2: trên đỏ, dưới xanh dương → cả ô = nửa trên ▀.
         let mut img = ComicImage {
             w: 2,
             h: 2,
             rgb: vec![255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255],
+            png: None,
         };
         let line = comic_image_row(&img, 0, 1, 1, 0);
         assert_eq!(line.spans[0].content.as_ref(), "▀");
@@ -6757,6 +6923,7 @@ mod tests {
     fn v_key_switches_home_to_comic_mode() {
         let (tx, rx) = channel();
         let mut app = App {
+            comic_graphics: ComicGraphics::default(),
             update_notice: None,
             screen: Screen::Home(HomeState {
                 site_id: "truyenfull",
